@@ -98,8 +98,8 @@ python -m pytest code/tests -q            # offline tests
 
 ## Models, cost and nondeterminism
 
-- Agent: Claude Sonnet 5.5 (`claude-sonnet-5-5`). Judge: Claude Haiku 5.5 (`claude-haiku-5-5`). Cost is roughly $0.04 to $0.045 per case on a cold cache.
-- Every model response is cached on disk in `code/cache/`, keyed by model, prompt and media hash. Reruns replay the cache, so they are free and reproducible. Model output can vary on a cold cache; every scored number is deterministic and does not depend on it.
+- Agent: Claude Sonnet 5.5 (`claude-sonnet-5-5`). Judge: Claude Haiku 5.5 (`claude-haiku-5-5`). Measured cost of the final 500-case run: about $17.79 on a cold cache ($0.036 per case, including the one-time media pass); judge about $0.38 per 500 cases. See `evaluation/usage_report.md`.
+- Every model response is cached on disk in `code/cache/`, keyed by model, prompt and media hash. Reruns replay the cache, so they are free and reproducible. A fresh clone without `code/cache/` makes live API calls (needs ANTHROPIC_API_KEY and spends about $18 for the scored set). Model output can vary on a cold cache; every scored number is deterministic and does not depend on it.
 - When a model call fails or text fails validation, the pipeline uses a deterministic fallback and records it, with a short key-free error detail, in the case trace and the call log.
 - Measured full-run numbers (calls, tokens, cost, verdict counts) are in `evaluation/usage_report.md` and `evaluation/evaluation.md`.
 
