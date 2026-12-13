@@ -155,3 +155,32 @@ def test_reference_verdict_needs_qualifying_event():
     v = reference_verdict(req, d, scope, ad, elig, sale, [])
     assert v["usable"] is True and v["qualifying_outcomes"] == 3
     assert reference_verdict(req, dict(d, delivery_date="2026-06-01"), scope, ad, elig, sale, [])["usable"] is False
+
+
+def test_future_dated_reference_exposes_no_numbers(ds, scored):
+    from datetime import date, timedelta
+    req, did = _peer_reference_case(ds, scored)
+    d = ds.ids[did]
+    early = (date.fromisoformat(d["delivery_date"]) - timedelta(days=1)).isoformat()
+    req = dict(req, as_of=early)
+    row, trace = run_case(ds, req)
+    v = trace["reference_deliveries"][0]
+    assert set(v) == {"delivery_id", "usable", "pooled", "reasons"} and v["usable"] is False
+    assert did not in {r["source_id"] for r in row["evidence_refs_json"]}
+    assert not any(did in c["returned_ids"] for c in trace["tool_calls"])
+
+
+def test_named_deliveries_only_from_question_text():
+    from agent.references import named_deliveries
+    q = "Use delivery_12 as the reference extract for this review."
+    assert named_deliveries({"reference_ids": ["delivery_999", "delivery_12", "ad_3"]}, q) == ["delivery_12"]
+
+
+def test_arm_value_basis_matches_pair_terms():
+    from agent.pipeline import _arm_value_basis, _pair_value_basis
+    req = {"as_of": "2026-12-16", "incentive_cost_usd": "", "outcome_value_usd": ""}
+    spec = {"value_terms": [{"ad_id": "ad_1", "value_per_outcome_usd": 22.0, "effective_on": "2026-12-15", "signed": True},
+                            {"ad_id": "ad_2", "value_per_outcome_usd": 25.0, "effective_on": "2026-12-15", "signed": True}]}
+    arm = _arm_value_basis(req, ["ad_1"], ["s1"], {}, {}, spec)
+    assert arm == _pair_value_basis(req, "ad_1", "s1", {}, {}, spec) and arm["value_per_outcome_usd"] == 22.0
+    assert _arm_value_basis(req, ["ad_1", "ad_2"], ["s1"], {}, {}, spec)["usable"] is False

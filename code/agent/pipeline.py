@@ -56,6 +56,26 @@ def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, sco
     return refs
 
 
+def _pair_value_basis(req, ad_id, scope_id, limits, terms, spec) -> dict:
+    lim = limits.get((scope_id, ad_id))
+    lt = {**terms.get(lim["limit_id"], {}), "limit_id": lim["limit_id"]} if lim else None
+    return resolve_value(req, ad_id, lt, spec.get("value_terms") or [])
+
+
+def _arm_value_basis(req, ad_ids, scope_ids, limits, terms, spec) -> dict:
+    """An arm uses its ads' value basis when every (ad, scope) in it resolves to the same usable value."""
+    bases = [_pair_value_basis(req, a, s, limits, terms, spec) for a in ad_ids for s in scope_ids] or \
+            [resolve_value(req, "", None, spec.get("value_terms") or [])]
+    usable = [b for b in bases if b.get("usable")]
+    keys = {(b["value_per_outcome_usd"], b["incentive_per_outcome_usd"]) for b in usable}
+    if len(usable) == len(bases) and len(keys) == 1:
+        return usable[0]
+    if not usable:
+        return bases[0]
+    return {"value_per_outcome_usd": None, "source": None, "usable": False,
+            "reason": "arm pools ads or scopes with different per-outcome values"}
+
+
 def _decision_metrics(pairs, projections) -> list[dict]:
     proj = {(p["ad_variant_id"], p["scope_id"]): p for p in projections}
     out = []
@@ -89,9 +109,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     limits = latest_limits(visible_limits, req["as_of"], terms)
     if req["objective"] == "net_value":
         for p in pairs:
-            lim = limits.get((p.scope_id, p.ad_id))
-            lt = {**terms.get(lim["limit_id"], {}), "limit_id": lim["limit_id"]} if lim else None
-            apply_value_basis(p, resolve_value(req, p.ad_id, lt, spec.get("value_terms") or []))
+            apply_value_basis(p, _pair_value_basis(req, p.ad_id, p.scope_id, limits, terms, spec))
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
                               excluded_ads=set(spec.get("excluded_ad_ids") or []),
@@ -112,7 +130,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     fundable = {k for k, r in reasons.items() if not r or r == ["budget exhausted"] or r == ["no room left in scope"]}
 
     all_scope_dids = [d["delivery_id"] for d in tb.deliveries([s["scope_id"] for s in rec["scopes"]])]
-    ab = analyze_ab(tb, all_scope_dids)
+    ab = analyze_ab(tb, all_scope_dids, lambda ads, sids: _arm_value_basis(req, ads, sids, limits, terms, spec))
 
     video_ads = {p.ad_id for p in pairs if (ds.ads.get(p.ad_id, {}).get("media_path") or "").endswith(".mp4")}
     seg_dids = [d for p in pairs if p.ad_id in video_ads for d in p.delivery_ids]

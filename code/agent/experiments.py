@@ -4,11 +4,15 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from .data import Toolbox
-from .metrics import PairMetric, index_by_delivery, metrics_for, num
+from .metrics import PairMetric, apply_value_basis, index_by_delivery, metrics_for, num
 
 
-def analyze_ab(tb: Toolbox, delivery_ids: list[str]) -> list[dict]:
-    """For each visible completed comparison touching these deliveries, pool each arm."""
+def analyze_ab(tb: Toolbox, delivery_ids: list[str], value_for=None) -> list[dict]:
+    """For each visible completed comparison touching these deliveries, pool each arm.
+
+    value_for(ad_ids, scope_ids) gives the per-outcome value basis for net value, the same
+    one the pair metrics use, so arm and pair net values agree.
+    """
     out = []
     for comp_id, rows in tb.ab_tests(delivery_ids).items():
         arm_rows: dict[str, list[dict]] = {}
@@ -25,12 +29,15 @@ def analyze_ab(tb: Toolbox, delivery_ids: list[str]) -> list[dict]:
             ad_ids = sorted({d["ad_id"] for d in ds})
             m: PairMetric = metrics_for(tb.req, ",".join(ad_ids), ",".join(sorted({d["scope_id"] for d in ds})),
                                         ds, out_by_d, sec_by_d)
+            if tb.req["objective"] == "net_value" and value_for is not None:
+                apply_value_basis(m, value_for(ad_ids, sorted({d["scope_id"] for d in ds})))
             first = arm_rows[arm_id][0]
             arms.append({
                 "arm_id": arm_id, "ad_ids": ad_ids, "delivery_ids": arm_dids[arm_id],
                 "spend_usd": num(m.spend), "qualifying_outcomes": m.outcomes,
                 "primary": {k: v for k, v in m.primary.items() if not k.startswith("_")},
                 "secondary": m.secondary,
+                **({"value_basis": m.value_basis} if m.value_basis else {}),
                 "secondary_counts": [m.sec_num, m.sec_den],
                 "outcome_report_ids": m.outcome_report_ids, "secondary_report_ids": m.secondary_report_ids,
                 "changed_element": first.get("changed_element"), "held_fixed": first.get("held_fixed"),

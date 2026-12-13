@@ -153,7 +153,10 @@ class Toolbox:
         return rows
 
     def scope(self, scope_id: str) -> dict:
-        """Fetch one scope row by ID (it may belong to another case or to none)."""
+        """Fetch one scope row by ID (it may belong to another case or to none).
+
+        Scope rows carry no report or delivery dates, so there is nothing to filter by as_of.
+        """
         r = self.ds.ids.get(scope_id)
         r = r if r and "audience" in r else None
         self.trace.log("get_scope", {"scope_id": scope_id}, [scope_id] if r else [])
@@ -164,7 +167,20 @@ class Toolbox:
         return self.ds.ads.get(ad_id, {})
 
     def delivery(self, delivery_id: str) -> dict:
-        """Fetch one delivery by ID (any scope), e.g. a peer delivery named in a test arm."""
+        """Fetch one delivery by ID (any scope), e.g. a peer delivery named in a test arm.
+
+        A delivery dated after as_of is not returned (empty dict) and not marked as opened.
+        """
         d = self.ds.ids.get(delivery_id)
+        if d and "delivery_date" not in d:
+            d = None
+        if d and (d.get("delivery_date") or "") > self.as_of:
+            self.trace.log("get_delivery", {"delivery_id": delivery_id, "hidden": "dated after as_of"}, [])
+            return {}
         self.trace.log("get_delivery", {"delivery_id": delivery_id}, [delivery_id] if d else [])
         return d or {}
+
+    def delivery_after_cutoff(self, delivery_id: str) -> bool:
+        """True if the ID is a delivery dated after as_of; reveals nothing else about it."""
+        d = self.ds.ids.get(delivery_id) or {}
+        return (d.get("delivery_date") or "") > self.as_of
