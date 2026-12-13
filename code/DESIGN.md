@@ -4,7 +4,7 @@ Each ambiguity in the data or contract, the rule the code applies and why. Rules
 
 | Rule | Choice | Reason |
 | --- | --- | --- |
-| Controlling report | Among reports for a delivery and event (or metric), the latest by `reported_on` controls; on a tie a signed or final reconciliation beats a snapshot | Later reports revise earlier ones; the as_of filter already removed future reports |
+| Controlling report | Among reports for a delivery and event (or metric), the latest by `reported_on` controls; on a tie a signed or final reconciliation beats a snapshot. A non-reconciled operational or dashboard export (definition reads operational, dashboard export, rolling, repeated submissions or at refresh time, and is not signed, final or reconciled) never overrides another visible report for the same delivery, however late it is dated; it controls only when it is the only one | Later reports revise earlier ones; the as_of filter already removed future reports. A rolling export that counts repeat submissions measures demand, not the qualifying outcome, so a later export must not replace the signed reconciliation |
 | Placeholder definitions | Reports whose `measurement_definition` says placeholder are ignored | A dashboard placeholder is not a measurement |
 | Open review | A controlling report with a null value and `settles_on` after `as_of` gives `pending`; a null value with no future settle date gives `unavailable` | The contract separates not yet known from not available |
 | Pooling | All deliveries of one (ad, scope) pair are summed: spend, outcomes, numerators, denominators. If any delivery is pending, the pair is pending | Rates must be ratios of sums, not averages of rates; a partial sum would look cheaper than it is |

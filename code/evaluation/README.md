@@ -30,4 +30,4 @@ Writes `evaluation.md` (one verdict per case) and `usage_report.md`. The judge n
 
 Verdict: FAIL if any FAIL check trips, else WARN if any warning, else PASS.
 Sample scoring compares allocations, unallocated, per-pair metrics, comparisons, evidence refs and creative ad sets to the worked plans.
-Tests: `pytest tests/test_evaluation.py -q` (offline, judge disabled).
+Tests: `python -m pytest code/tests/test_evaluation.py -q` (offline, judge disabled).

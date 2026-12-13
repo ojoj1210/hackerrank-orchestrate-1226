@@ -76,7 +76,7 @@ Evaluate the result:
 
 ```bash
 python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv
-python -m pytest tests -q            # offline tests
+python -m pytest code/tests -q            # offline tests
 ```
 
 ## Comparisons
@@ -120,4 +120,4 @@ python -m pytest tests -q            # offline tests
 
 ## Tests
 
-`python -m pytest tests -q`: engine arithmetic and allocation, evaluator checks and offline LLM handling (cache, fallbacks, grounding). No network or key needed.
+`python -m pytest code/tests -q`: engine arithmetic and allocation, evaluator checks and offline LLM handling (cache, fallbacks, grounding). No network or key needed.

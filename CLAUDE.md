@@ -276,5 +276,5 @@ Not installed:
    ```bash
    python code/main.py               # writes ./output.csv (flags: --input sample|scored, --no-llm, --workers, --cases, --fresh-log)
    python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv   # writes code/evaluation/evaluation.md and usage_report.md
-   python -m pytest tests -q         # offline tests
+   python -m pytest code/tests -q         # offline tests
    ```

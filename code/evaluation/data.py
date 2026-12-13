@@ -21,6 +21,21 @@ def _rows(dataset, name, table):
         con.close()
 
 
+_EXPORT_MARKERS = ("dashboard export", "operational", "rolling", "repeated", "at refresh time")
+
+
+def controlling_key(r):
+    """Sort key for the report that controls a delivery: reconciled before operational export, then latest.
+
+    Mirrors the agent's rule independently: a non-reconciled operational or dashboard export
+    never overrides another visible report for the same delivery, whatever its date.
+    """
+    d = (r.get("measurement_definition") or "").lower()
+    export = any(m in d for m in _EXPORT_MARKERS) and not (
+        "signed" in d or "final" in d or ("reconcil" in d and "pending" not in d))
+    return (not export, r["reported_on"])
+
+
 class Dataset:
     """In-memory index of the evidence tables, used for independent recomputation."""
 
@@ -64,7 +79,7 @@ class Dataset:
                     if r["reported_on"] <= as_of and (metric is None or r["metric"] == metric)]
             if not reps:
                 continue
-            r = max(reps, key=lambda x: x["reported_on"])
+            r = max(reps, key=controlling_key)
             seen = True
             if r["numerator"] is None or r["denominator"] in (None, 0):
                 missing = True
@@ -86,7 +101,7 @@ class Dataset:
             if not reps:
                 continue
             found = True
-            outcomes += max(reps, key=lambda x: x["reported_on"])["count"]
+            outcomes += max(reps, key=controlling_key)["count"]
             spend += d["spend_usd"] or 0.0
         if not found or outcomes == 0:
             return None

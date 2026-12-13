@@ -55,10 +55,25 @@ class PairMetric:
         }
 
 
+_EXPORT_MARKERS = ("dashboard export", "operational", "rolling", "repeated", "at refresh time")
+
+
+def is_operational_export(definition: str | None) -> bool:
+    """A non-reconciled operational or dashboard export (rolling counts, repeat submissions)."""
+    d = (definition or "").lower()
+    if not any(m in d for m in _EXPORT_MARKERS):
+        return False
+    reconciled = "signed" in d or "final" in d or ("reconcil" in d and "pending" not in d)
+    return not reconciled
+
+
 def controlling_report(reports: list[dict]) -> dict | None:
     """Latest visible report wins; dashboard placeholders never control.
 
-    Ties on reported_on prefer a signed/final reconciliation over a snapshot.
+    A non-reconciled operational export (rolling, repeat submissions) never overrides a
+    reconciled or plain report for the same delivery, however late it is dated; it controls
+    only when nothing else is visible. Ties on reported_on prefer a signed/final
+    reconciliation over a snapshot.
     """
     cands = [r for r in reports if "placeholder" not in (r.get("measurement_definition") or "").lower()]
     if not cands:
@@ -67,7 +82,8 @@ def controlling_report(reports: list[dict]) -> dict | None:
     def key(r):
         d = (r.get("measurement_definition") or "").lower()
         signed = ("signed" in d) or ("final" in d)
-        return (r.get("reported_on") or "", signed, int(r["report_id"].rsplit("_", 1)[-1]))
+        return (not is_operational_export(d), r.get("reported_on") or "", signed,
+                int(r["report_id"].rsplit("_", 1)[-1]))
 
     return max(cands, key=key)
 

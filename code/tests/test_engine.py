@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "code"))
 
 from agent.data import Dataset, Toolbox, Trace, load_requests  # noqa: E402
@@ -184,3 +184,27 @@ def test_arm_value_basis_matches_pair_terms():
     arm = _arm_value_basis(req, ["ad_1"], ["s1"], {}, {}, spec)
     assert arm == _pair_value_basis(req, "ad_1", "s1", {}, {}, spec) and arm["value_per_outcome_usd"] == 22.0
     assert _arm_value_basis(req, ["ad_1", "ad_2"], ["s1"], {}, {}, spec)["usable"] is False
+
+
+def test_operational_export_never_overrides_signed_reconciliation():
+    from agent.metrics import controlling_report
+    signed_early = {"report_id": "outcome-report_1", "reported_on": "2026-01-26", "count": 23,
+                    "measurement_definition": "Signed seven-day reconciliation. One request per household."}
+    signed_late = {"report_id": "outcome-report_2", "reported_on": "2026-01-28", "count": 13,
+                   "measurement_definition": "Signed seven-day reconciliation. One request per household."}
+    export = {"report_id": "outcome-report_3", "reported_on": "2026-01-29", "count": 27,
+              "measurement_definition": "Operational dashboard export. Rolling 14-day request submissions at "
+                                        "refresh time. Includes repeated household submissions."}
+    assert controlling_report([signed_early, signed_late, export])["report_id"] == "outcome-report_2"
+    assert controlling_report([signed_early, export])["report_id"] == "outcome-report_1"
+    assert controlling_report([export])["report_id"] == "outcome-report_3"
+    plain_early = {"report_id": "outcome-report_4", "reported_on": "2026-01-20", "count": 30,
+                   "measurement_definition": ""}
+    assert controlling_report([plain_early, signed_early])["report_id"] == "outcome-report_1"
+
+
+def test_evaluator_mirrors_controlling_rule():
+    from evaluation.data import controlling_key
+    signed = {"reported_on": "2026-01-26", "measurement_definition": "Signed seven-day reconciliation."}
+    export = {"reported_on": "2026-01-29", "measurement_definition": "Operational dashboard export. Rolling 14-day."}
+    assert max([signed, export], key=controlling_key) is signed
