@@ -11,6 +11,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from .llm import errdetail
 from .metrics import num
 from .perception import UNTRUSTED
 
@@ -144,7 +145,7 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         out: PlanText = llm.parse("write_plan_text", facts["request"]["case_id"], SYSTEM, content, PlanText,
                                   max_tokens=8000)
     except Exception as e:  # noqa: BLE001
-        fallbacks.append(f"write_plan_text: {type(e).__name__}")
+        fallbacks.append(f"write_plan_text: {errdetail(e)}")
         return _template(facts)
     text = out.model_dump()
     bad = _ungrounded(text["rationale"], blob)

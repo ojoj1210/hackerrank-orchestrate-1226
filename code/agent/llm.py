@@ -20,6 +20,13 @@ def cost_usd(model: str, inp: int, out: int, cache_read: int = 0) -> float:
     return (inp * p["input"] + out * p["output"] + cache_read * p["cache_read"]) / 1_000_000
 
 
+def errdetail(e: Exception) -> str:
+    """Short exception text for traces; strips anything that looks like a key."""
+    import re
+    msg = re.sub(r"sk-[A-Za-z0-9_\-]{8,}", "[redacted]", str(e))
+    return f"{type(e).__name__}: {msg[:300]}"
+
+
 class LLM:
     def __init__(self, model: str, cache_dir: Path = CACHE_DIR / "llm", log_path: Path = CALL_LOG,
                  effort: str = "low"):
@@ -50,12 +57,16 @@ class LLM:
                        "cost_usd": 0.0, "cached": True, "original_cost_usd": data.get("_cost", 0)})
             return schema.model_validate(data["output"])
         t0 = time.time()
-        resp = self.client.messages.parse(
-            model=self.model, max_tokens=max_tokens, system=system,
-            messages=[{"role": "user", "content": content}],
-            output_config={"effort": self.effort},
-            output_format=schema,
-        )
+        try:
+            resp = self.client.messages.parse(
+                model=self.model, max_tokens=max_tokens, system=system,
+                messages=[{"role": "user", "content": content}],
+                output_config={"effort": self.effort},
+                output_format=schema,
+            )
+        except Exception as e:
+            self._log({**base, "error": errdetail(e), "cost_usd": 0.0, "cached": False})
+            raise
         u = resp.usage
         cr = getattr(u, "cache_read_input_tokens", 0) or 0
         c = cost_usd(self.model, u.input_tokens, u.output_tokens, cr)
