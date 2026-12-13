@@ -36,3 +36,5 @@ code/cache/
 code/runs/
 code/agent_traces/
 .superpowers/
+agent-trace/
+code/evaluation/.judge_cache/
