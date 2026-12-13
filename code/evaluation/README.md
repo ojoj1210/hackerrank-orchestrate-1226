@@ -3,13 +3,15 @@
 Scores `output.csv` against the request file, the SQLite evidence and (optionally) agent traces and an LLM judge.
 
 ```bash
-python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv
+python code/main.py --input sample     # agent on the 37 worked samples -> code/runs/sample_output.csv
+python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv \
+    --samples dataset/sample_output.csv --sample-output code/runs/sample_output.csv
 # development check against worked plans, offline:
 python code/evaluation/main.py --output dataset/sample_output.csv --requests dataset/sample_marketing_requests.csv \
     --samples dataset/sample_output.csv --no-judge --out-dir <scratch dir>
 ```
 
-Options: `--traces code/agent_traces`, `--calls code/runs/llm_calls.jsonl`, `--no-judge`, `--judge-limit N`, `--out-dir`.
+Options: `--samples` (worked plans) with `--sample-output` (the agent's sample run, scored per column into `evaluation.md`), `--traces code/agent_traces`, `--calls code/runs/llm_calls.jsonl`, `--no-judge`, `--judge-limit N`, `--out-dir`.
 Writes `evaluation.md` (one verdict per case) and `usage_report.md`. The judge needs `ANTHROPIC_API_KEY` (repo-root `.env`); results are cached in `code/evaluation/.judge_cache/` and judge calls logged to `code/runs/judge_calls.jsonl`.
 
 ## Checks

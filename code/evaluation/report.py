@@ -19,7 +19,7 @@ def build_report(res, meta):
          f"- Output file: `{meta['output']}`",
          f"- Requests file: `{meta['requests']}` ({n} cases)",
          f"- Agent traces: `{meta['traces']}` ({sum(1 for v in cases.values() if v['trace'])} found)",
-         f"- Sample scoring: {('`' + meta['samples'] + '`') if meta.get('samples') else 'not run'}",
+         f"- Sample scoring: {('`' + (meta.get('sample_output') or meta['output']) + '` against `' + meta['samples'] + '`') if meta.get('samples') else 'not run'}",
          f"- LLM judge: {res['judge']['model'] + f' ({res['judge']['n']} cases judged, {res['judge']['errors']} errors)' if res['judge']['model'] else 'judge skipped'}"]
     if meta.get("note"):
         L.append(f"- Note: {meta['note']}")

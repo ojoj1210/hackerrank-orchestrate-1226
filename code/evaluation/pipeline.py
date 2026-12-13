@@ -34,7 +34,7 @@ def trace_steps(t):
 
 
 def evaluate(output_path, requests_path, dataset_dir, samples_path=None, trace_dir=None, use_judge=True,
-             judge_limit=None, cache_dir=None, judge_log=None):
+             judge_limit=None, cache_dir=None, judge_log=None, sample_output_path=None):
     requests = read_requests(requests_path)
     req_by_id = {r["case_id"]: r for r in requests}
     ds = Dataset(dataset_dir)
@@ -97,13 +97,22 @@ def evaluate(output_path, requests_path, dataset_dir, samples_path=None, trace_d
     sample = None
     if samples_path:
         srows, _ = schema.load_output(samples_path)
+        graded = parsed_rows
+        if sample_output_path:
+            # The worked samples have their own case ids, so a separate sample run is scored here.
+            prows, _ = schema.load_output(sample_output_path)
+            graded = {}
+            for pr in prows:
+                got, errs = schema.parse_row(pr)
+                if not errs:
+                    graded[pr["case_id"]] = got
         per_case = {}
         for sr in srows:
             cid = sr["case_id"]
-            if cid in parsed_rows:
+            if cid in graded:
                 exp, errs = schema.parse_row(sr)
                 if not errs:
-                    per_case[cid] = sample_score.score_case(parsed_rows[cid], exp)
+                    per_case[cid] = sample_score.score_case(graded[cid], exp)
         sample = {"per_case": per_case, "aggregate": sample_score.aggregate(per_case)}
 
     for cid, v in cases.items():
