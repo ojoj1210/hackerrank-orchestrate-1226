@@ -189,7 +189,7 @@ cached creative notes, precomputed metrics table)
 ├── problem_statement.md       # full challenge contract
 ├── SUBMISSION.md              # packaging and upload guide
 ├── agent_trace_instructions.md
-├── code/                      # our agent (main.py) and evaluator (evaluation/)
+├── code/                      # agent (code/agent, code/main.py) and evaluator (code/evaluation)
 ├── dataset/                   # read-only kickoff inputs
 └── .claude/
     ├── rules/                 # git-safety, skill-security, challenge-rules, planning, parallel-work, usage-alert
@@ -272,8 +272,9 @@ Not installed:
    ```
    The status line shows model, context and 5h/7d usage, and adds a `!!` warning at 90%. The hook adds a one-time reminder per window, which `usage-alert.md` tells Claude to pass on.
 9. **Start Claude Code** from the repo root and follow the `log.txt` format in `AGENTS.md`.
-10. **Run** (once implemented)
+10. **Run**
    ```bash
-   python code/main.py               # writes ./output.csv
-   python code/evaluation/main.py    # writes code/evaluation/evaluation.md and usage_report.md
+   python code/main.py               # writes ./output.csv (flags: --input sample|scored, --no-llm, --workers, --cases, --fresh-log)
+   python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv   # writes code/evaluation/evaluation.md and usage_report.md
+   python -m pytest tests -q         # offline tests
    ```
