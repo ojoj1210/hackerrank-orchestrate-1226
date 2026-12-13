@@ -1,0 +1,32 @@
+# Development transcript and traces (AGENTS.md: keep out of version control)
+log.txt
+agent-trace.zip
+traces/
+
+# Generated submission files
+/output.csv
+code.zip
+chat_transcript.zip
+submission-stage/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
