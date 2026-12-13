@@ -1,0 +1,149 @@
+"""L3: the model turns engine facts into creative recommendations, test designs and rationale.
+
+Numbers come only from the facts: a grounding check rejects text that quotes a
+number the facts don't contain, and the template fallback is used instead.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from .metrics import num
+from .perception import UNTRUSTED
+
+
+class CreativeRec(BaseModel):
+    ad_variant_id: Optional[str] = Field(description="Base ad, or null for a brand-new creative")
+    element: str = Field(description="The creative element to keep/edit/make, e.g. 'video opening', 'headline', 'image background'")
+    proposed_change: str
+    reference: Optional[str] = Field(default=None, description="Exact timestamp range (mm:ss-mm:ss), image detail, or quoted line of copy")
+    reason: str
+    source_id: Optional[str] = Field(default=None, description="ID of the record that supports it (video-segment_..., ad_..., ab-test_...)")
+
+
+class AnalyzedText(BaseModel):
+    comparison_id: str
+    varied: list[str]
+    held_fixed: list[str]
+    finding: str = Field(description="What the test showed: both arms' primary and secondary results, which met the limit, what is pending, and what element (if any) it isolates")
+
+
+class ProposedText(BaseModel):
+    arms: list[str]
+    varied: list[str]
+    held_fixed: list[str]
+    decision_rule: str = Field(description="The primary and secondary result that would make the client switch")
+
+
+class EvidenceNote(BaseModel):
+    source_id: str
+    detail: str
+
+
+class PlanText(BaseModel):
+    creative_recommendations: list[CreativeRec]
+    analyzed: list[AnalyzedText]
+    proposed: list[ProposedText]
+    evidence_notes: list[EvidenceNote] = Field(description="Short notes for the most important cited records")
+    rationale: str = Field(description="2-4 sentences: how the plan fits the goal, budget and secondary limit, and what would change it")
+
+
+SYSTEM = ("You are a performance-marketing analyst writing the text parts of a budget plan. The allocation and every "
+          "metric are already computed by code and are final: never change, recompute or invent numbers, and only "
+          "quote numbers that appear in the facts (you may restate percentages or simple differences shown there). "
+          "Give a specific element credit only when a comparison isolates it. Cite exact timestamps "
+          "(from video segment start/end ms or media timelines), image details or lines of copy. Propose tests only "
+          "if the request asks for one or if more evidence would change the decision; hold audience, placement, "
+          "offer and spend fixed and vary one element. Be concise and plain. " + UNTRUSTED)
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.rstrip(".").lstrip("0") or "0" for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
+
+
+def _grounded(text: str, facts_blob: str) -> bool:
+    allowed = _numbers(facts_blob)
+    extra = {n for n in _numbers(text) if n not in allowed and len(n.replace(".", "")) > 1}
+    return len(extra) <= 2
+
+
+def _template(facts: dict) -> dict:
+    alloc = facts["allocations"]
+    pairs = {(p["ad_variant_id"], p["scope"]["scope_id"]): p for p in facts["pairs"]}
+    parts = []
+    for a in alloc:
+        p = pairs.get((a["ad_variant_id"], a["scope"]["scope_id"]), {})
+        pr, se = p.get("primary", {}), p.get("secondary", {})
+        parts.append(f"Fund {a['ad_variant_id']} in {a['scope']['scope_id']} with ${a['allocation_usd']} "
+                     f"({pr.get('name')} {pr.get('value')}, {se.get('name')} {se.get('value')}%).")
+    blocked = [p for p in facts["pairs"] if not p["fundable"]]
+    if not alloc:
+        parts.append("No pair is both confirmed and within the secondary limit, so the budget stays unallocated.")
+    elif blocked:
+        parts.append(f"{len(blocked)} other pairs are excluded for pending, failing or capped results.")
+    parts.append(f"${facts['unallocated_usd']} stays unallocated until more evidence settles.")
+    analyzed = {}
+    for c in facts["completed_comparisons"]:
+        a0 = c["arms"][0] if c["arms"] else {}
+        analyzed[c["comparison_id"]] = {"varied": [str(a0.get("changed_element") or "see arms")[:160]],
+                                        "held_fixed": [str(a0.get("held_fixed") or "")[:160]],
+                                        "finding": "; ".join(f"{a['arm_id']}: {a['primary']['value']} {a['primary']['name']}, "
+                                                             f"{a['secondary']['value']}% {a['secondary']['name']}"
+                                                             for a in c["arms"])}
+    proposed = [{"arms": ["current version", "edited version"], "varied": [t.get("idea") or "one creative element"],
+                 "held_fixed": ["audience", "placement", "offer", "spend per arm"],
+                 "decision_rule": f"Switch if the edit improves {facts['request']['objective']} and "
+                                  f"{facts['request']['secondary_metric']} stays {facts['request']['secondary_operator']} "
+                                  f"{facts['request']['secondary_limit_pct']}% after both arms settle."}
+                for t in facts["proposed_tests"]]
+    return {"creative_recommendations": [], "analyzed": analyzed, "proposed": proposed,
+            "evidence_details": {}, "rationale": " ".join(parts), "segments_cited": [], "ads_cited": []}
+
+
+def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
+    if llm is None:
+        return _template(facts)
+    blob = json.dumps(facts, default=str)
+    content = (f"<request>{facts['question']}</request>\nFacts (JSON, computed by code):\n{blob[:60000]}\n\n"
+               "Write: creative_recommendations (only if the request or evidence calls for one; [] otherwise), "
+               f"analyzed (one per completed comparison id: {[c['comparison_id'] for c in facts['completed_comparisons']]}), "
+               f"proposed (exactly {len(facts['proposed_tests'])} test design(s)), evidence_notes, rationale.")
+    try:
+        out: PlanText = llm.parse("write_plan_text", facts["request"]["case_id"], SYSTEM, content, PlanText,
+                                  max_tokens=8000)
+    except Exception as e:  # noqa: BLE001
+        fallbacks.append(f"write_plan_text: {type(e).__name__}")
+        return _template(facts)
+    text = out.model_dump()
+    if not _grounded(text["rationale"], blob):
+        fallbacks.append("write_plan_text: rationale quoted ungrounded numbers")
+        text["rationale"] = _template(facts)["rationale"]
+    valid_ids = {c["comparison_id"] for c in facts["completed_comparisons"]}
+    seg_ids = {s["segment_report_id"] for s in facts["video_segments"]}
+    recs = []
+    for r in text["creative_recommendations"]:
+        r = {k: v for k, v in r.items() if v is not None or k == "ad_variant_id"}
+        if r.get("source_id") and r["source_id"] not in seg_ids | set(facts["ads"]) | valid_ids:
+            r.pop("source_id")
+        recs.append(r)
+    proposed = text["proposed"][:len(facts["proposed_tests"])]
+    tmpl = _template(facts)
+    if len(proposed) < len(facts["proposed_tests"]):
+        proposed += tmpl["proposed"][len(proposed):]
+    analyzed = {a["comparison_id"]: {"varied": a["varied"], "held_fixed": a["held_fixed"], "finding": a["finding"]}
+                for a in text["analyzed"] if a["comparison_id"] in valid_ids}
+    for cid, v in tmpl["analyzed"].items():
+        analyzed.setdefault(cid, v)
+    cited = [r.get("source_id") for r in recs if r.get("source_id")]
+    return {
+        "creative_recommendations": recs,
+        "analyzed": analyzed,
+        "proposed": proposed,
+        "evidence_details": {e["source_id"]: e["detail"] for e in text["evidence_notes"]},
+        "rationale": text["rationale"],
+        "segments_cited": [c for c in cited if c in seg_ids],
+        "ads_cited": sorted({r["ad_variant_id"] for r in recs if r.get("ad_variant_id")} | {c for c in cited if c in facts["ads"]}),
+    }

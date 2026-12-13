@@ -1,0 +1,164 @@
+"""Run one request end to end: tools -> perception -> engine -> writer -> guards."""
+from __future__ import annotations
+
+from .allocate import Constraints, allocate, latest_limits
+from .data import Dataset, Toolbox, Trace
+from .experiments import analyze_ab, test_feasibility
+from .guards import check_row
+from .metrics import compute_pairs, num
+from . import perception, writer
+
+
+def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, scopes_used, details) -> list[dict]:
+    refs: list[dict] = []
+    seen = set()
+
+    def add(sid, detail):
+        if sid and sid not in seen:
+            seen.add(sid)
+            refs.append({"source_id": sid, "detail": details.get(sid) or detail})
+
+    add(req["case_id"], f"Budget ${num(float(req['budget_usd']))}, objective {req['objective']}, "
+                        f"{req['secondary_metric']} {req['secondary_operator']} {req['secondary_limit_pct']}%")
+    by_scope: dict[str, list] = {}
+    for p in pairs:
+        by_scope.setdefault(p.scope_id, []).append(p)
+    for sid in scopes_used:
+        add(sid, "Eligible scope considered for this plan")
+        for p in by_scope.get(sid, []):
+            for rid in p.outcome_report_ids:
+                add(rid, f"{p.ad_id} qualifying outcomes in {sid}: {p.outcomes}")
+            for rid in p.secondary_report_ids:
+                s = p.secondary
+                add(rid, f"{p.ad_id} {s['name']} in {sid}: " +
+                    (f"{p.sec_num} of {p.sec_den}" if s["status"] == "confirmed" else s["status"]))
+    for lid, text in limits_used.items():
+        add(lid, text)
+    for c in ab:
+        add(c["comparison_id"], "Completed comparison used for this plan")
+    for sid in segments_cited:
+        add(sid, "Video segment engagement cited")
+    for aid in ads_cited:
+        add(aid, "Creative copy inspected")
+    pmap = {(p.ad_id, p.scope_id): p for p in pairs}
+    for a in alloc:
+        p = pmap.get((a["ad_variant_id"], a["scope"]["scope_id"]))
+        if p:
+            for d in p.delivery_ids:
+                add(d, f"{p.ad_id} delivery in {p.scope_id}: ${num(p.spend)} spend")
+    return refs
+
+
+def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
+    trace = Trace(req["case_id"])
+    tb = Toolbox(ds, req, trace)
+    fallbacks: list[str] = []
+    brief = tb.brief()
+
+    spec = perception.parse_request(llm, req, brief, fallbacks)
+    pairs, rec = compute_pairs(tb)
+    eligible = rec["eligible"]
+    elig_ids = [s["scope_id"] for s in eligible]
+    limits = latest_limits(tb.ad_limits(elig_ids), req["as_of"])
+
+    constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
+                              excluded_ads=set(spec.get("excluded_ad_ids") or []),
+                              excluded_scopes=set(spec.get("excluded_scope_ids") or []))
+    creative_checks = perception.check_creative_conditions(llm, tb, limits, pairs, fallbacks)
+    for (ad, sid), chk in creative_checks.items():
+        if chk.get("satisfied") is False:
+            constraints.creative_blocked[(ad, sid)] = f"creative condition not met: {chk.get('evidence', '')}"[:200]
+
+    alloc, unallocated, reasons = allocate(pairs, eligible, limits, float(req["budget_usd"]),
+                                           req["objective"], constraints)
+    fundable = {k for k, r in reasons.items() if not r or r == ["budget exhausted"] or r == ["no room left in scope"]}
+
+    all_scope_dids = [d["delivery_id"] for d in tb.deliveries([s["scope_id"] for s in rec["scopes"]])]
+    ab = analyze_ab(tb, all_scope_dids)
+
+    video_ads = {p.ad_id for p in pairs if (ds.ads.get(p.ad_id, {}).get("media_path") or "").endswith(".mp4")}
+    seg_dids = [d for p in pairs if p.ad_id in video_ads for d in p.delivery_ids]
+    segments = tb.segments(seg_dids) if seg_dids else []
+
+    tests = []
+    for t in spec.get("proposed_tests") or []:
+        tests.append({**t, "feasibility": test_feasibility(t, unallocated, req["as_of"])})
+
+    limits_used = {}
+    for (sid, ad), lim in limits.items():
+        if sid in elig_ids:
+            limits_used[lim["limit_id"]] = f"{ad} in {sid}: max ${num(lim['max_spend_usd'])}. {lim.get('reason') or ''}"[:220]
+
+    facts = {
+        "request": {k: req[k] for k in req if k != "question"}, "question": req["question"],
+        "spec": spec, "brief": brief[:2500],
+        "pairs": [{**p.as_decision_metric(), "fundable": not reasons[(p.ad_id, p.scope_id)],
+                   "blocked_by": reasons[(p.ad_id, p.scope_id)], "funnel": p.funnel,
+                   "secondary_counts": [p.sec_num, p.sec_den]} for p in pairs],
+        "scopes": [{k: s[k] for k in ("scope_id", "region", "country", "audience", "platform", "channel",
+                                       "os", "language", "age_band", "eligible", "max_spend_usd")}
+                   for s in rec["scopes"]],
+        "ad_limits": [{**{k: lim[k] for k in ("limit_id", "scope_id", "ad_id", "max_spend_usd", "remaining_capacity",
+                                                 "effective_on", "reason")},
+                       "creative_check": creative_checks.get((lim["ad_id"], lim["scope_id"]))}
+                      for lim in limits.values()],
+        "allocations": alloc, "unallocated_usd": unallocated,
+        "completed_comparisons": ab, "proposed_tests": tests,
+        "ads": {a: {k: ds.ads[a].get(k) for k in ("ad_copy", "cta", "media_path", "ad_source", "brand")}
+                for a in sorted({p.ad_id for p in pairs}) if a in ds.ads},
+        "video_segments": segments,
+        "media_notes": perception.media_notes_for(llm, ds, {p.ad_id for p in pairs}, fallbacks),
+    }
+    text = writer.write_plan_text(llm, facts, fallbacks)
+
+    comparisons = []
+    for c in ab:
+        comparisons.append({"status": "analyzed", "comparison_id": c["comparison_id"],
+                            "arms": [a["arm_id"] for a in c["arms"]],
+                            **text["analyzed"].get(c["comparison_id"], {}),
+                            "arm_results": [{"arm_id": a["arm_id"], "ad_ids": a["ad_ids"],
+                                             "delivery_ids": a["delivery_ids"], "spend_usd": a["spend_usd"],
+                                             "qualifying_outcomes": a["qualifying_outcomes"],
+                                             "primary": a["primary"], "secondary": a["secondary"]}
+                                            for a in c["arms"]]})
+    for i, t in enumerate(text["proposed"]):
+        feas = tests[i]["feasibility"] if i < len(tests) else {}
+        comparisons.append({"status": "proposed", "comparison_id": None, **t, **feas})
+
+    scopes_used = sorted({p.scope_id for p in pairs}, key=lambda s: elig_ids.index(s) if s in elig_ids else 0)
+    refs = _evidence(req, pairs, alloc, limits_used, ab, text["segments_cited"], text["ads_cited"],
+                     scopes_used, text["evidence_details"])
+    opened = trace.opened() | {req["case_id"]}
+    refs = [r for r in refs if r["source_id"] in opened]
+
+    row = {
+        "case_id": req["case_id"],
+        "allocations_json": alloc,
+        "unallocated_budget_usd": unallocated,
+        "decision_metrics_json": [p.as_decision_metric() for p in pairs],
+        "creative_recommendations_json": text["creative_recommendations"],
+        "comparisons_json": comparisons,
+        "evidence_refs_json": refs,
+        "rationale": text["rationale"],
+    }
+    guards = check_row(row, req, ds, fundable)
+    if not all(g["passed"] for g in guards):
+        hard = [g for g in guards if not g["passed"] and g["name"].split(":")[0] in
+                ("budget_balances", "scope_eligible", "pair_fundable", "scope_cap", "scope_in_case")]
+        if hard:
+            row["allocations_json"], row["unallocated_budget_usd"] = [], num(float(req["budget_usd"]))
+            fallbacks.append("guard_fallback_unallocated")
+        row["evidence_refs_json"] = [r for r in row["evidence_refs_json"]
+                                     if r["source_id"] in (req["case_id"],) or r["source_id"] in ds.ids]
+        guards = check_row(row, req, ds, fundable)
+
+    trace_out = {
+        "case_id": req["case_id"], "request": req, "spec": spec, "tool_calls": trace.tool_calls,
+        "pairs": [{"ad_id": p.ad_id, "scope_id": p.scope_id, "spend": p.spend, "outcomes": p.outcomes,
+                   "primary": {k: v for k, v in p.primary.items() if not k.startswith("_")},
+                   "secondary": p.secondary, "fundable": not reasons[(p.ad_id, p.scope_id)],
+                   "reasons": reasons[(p.ad_id, p.scope_id)]} for p in pairs],
+        "creative_checks": {f"{a}@{s}": v for (a, s), v in creative_checks.items()},
+        "allocations": row["allocations_json"], "guards": guards, "llm_fallbacks": fallbacks,
+    }
+    return row, trace_out
