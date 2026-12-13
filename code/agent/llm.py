@@ -35,8 +35,20 @@ class LLM:
         self.client = anthropic.Anthropic(max_retries=4)
         self.model, self.effort = model, effort
         self.cache_dir, self.log_path = cache_dir, log_path
+        self._tl = threading.local()
         cache_dir.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def last_cost(self) -> float:
+        """Cost of this thread's last parse call (the original cost when replayed from cache)."""
+        return getattr(self._tl, "cost", 0.0)
+
+    def log_replay(self, purpose: str, case_id: str, original_cost: float | None) -> None:
+        """Record a result replayed from a higher-level cache (no API call) with its original cost."""
+        self._log({"ts": datetime.now(timezone.utc).isoformat(), "case_id": case_id, "purpose": purpose,
+                   "model": self.model, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                   "cost_usd": 0.0, "cached": True, "original_cost_usd": original_cost})
 
     def _log(self, rec: dict) -> None:
         with _lock, open(self.log_path, "a", encoding="utf-8") as f:
@@ -55,6 +67,7 @@ class LLM:
             data = json.loads(path.read_text(encoding="utf-8"))
             self._log({**base, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
                        "cost_usd": 0.0, "cached": True, "original_cost_usd": data.get("_cost", 0)})
+            self._tl.cost = data.get("_cost", 0) or 0.0
             return schema.model_validate(data["output"])
         t0 = time.time()
         try:
@@ -70,6 +83,7 @@ class LLM:
         u = resp.usage
         cr = getattr(u, "cache_read_input_tokens", 0) or 0
         c = cost_usd(self.model, u.input_tokens, u.output_tokens, cr)
+        self._tl.cost = c
         self._log({**base, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
                    "cache_read_tokens": cr, "cost_usd": round(c, 6), "cached": False,
                    "latency_s": round(time.time() - t0, 2), "stop_reason": resp.stop_reason})

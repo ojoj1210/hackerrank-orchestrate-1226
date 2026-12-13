@@ -225,7 +225,10 @@ def media_notes(llm, root: Path, media_path: str, fallbacks: list) -> dict:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()[:24]
     cache = CACHE_DIR / "media" / f"{digest}.json"
     if cache.exists():
-        return json.loads(cache.read_text(encoding="utf-8"))
+        stored = json.loads(cache.read_text(encoding="utf-8"))
+        notes = stored["notes"] if "notes" in stored else stored
+        llm.log_replay("describe_media", media_path, stored.get("_cost"))
+        return notes
     content: list = []
     try:
         if path.suffix.lower() in (".mp4", ".mov", ".webm"):
@@ -245,7 +248,7 @@ def media_notes(llm, root: Path, media_path: str, fallbacks: list) -> dict:
         fallbacks.append(f"describe_media {media_path}: {errdetail(e)}")
         return {}
     cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(notes), encoding="utf-8")
+    cache.write_text(json.dumps({"notes": notes, "_cost": llm.last_cost}), encoding="utf-8")
     return notes
 
 

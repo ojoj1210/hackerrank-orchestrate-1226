@@ -41,8 +41,26 @@ def scope_calls(calls, case_ids):
     return kept, len(calls) - len(kept)
 
 
+def dedupe_media(calls):
+    """The media pass runs once per creative: keep one row per media path (a fresh row if any)."""
+    out, media = [], {}
+    for c in calls:
+        if _is_case_call(c):
+            out.append(c)
+            continue
+        key = (c.get("purpose"), c.get("case_id"))
+        prev = media.get(key)
+        if prev is None or (prev.get("cached") and not c.get("cached")):
+            media[key] = c
+    return out + list(media.values())
+
+
+def _orig(c) -> float:
+    return float(c.get("original_cost_usd") or 0.0) if c.get("cached") else float(c.get("cost_usd") or 0.0)
+
+
 def _table(calls):
-    agg = defaultdict(lambda: dict(calls=0, cached=0, inp=0, out=0, cr=0, cost=0.0))
+    agg = defaultdict(lambda: dict(calls=0, cached=0, inp=0, out=0, cr=0, cost=0.0, orig=0.0))
     for c in calls:
         model = c.get("model", "unknown")
         a = agg[model if _is_case_call(c) else f"{model} ({MEDIA_LABEL})"]
@@ -52,16 +70,19 @@ def _table(calls):
         a["out"] += c.get("output_tokens") or 0
         a["cr"] += c.get("cache_read_tokens") or 0
         a["cost"] += c.get("cost_usd") or 0.0
-    lines = ["| Provider | Model | Calls | Cached calls | Input tokens | Output tokens | Cache-read tokens | Total tokens | Cost USD |",
-             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    tot = dict(calls=0, cached=0, inp=0, out=0, cr=0, cost=0.0)
+        a["orig"] += _orig(c) if c.get("cached") else 0.0
+    lines = ["| Provider | Model | Calls | Fresh API calls | Cache-replayed calls | Input tokens (fresh) | "
+             "Output tokens (fresh) | Cache-read tokens (fresh) | Cost of fresh calls USD | "
+             "Original cost of replayed calls USD |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    tot = dict(calls=0, cached=0, inp=0, out=0, cr=0, cost=0.0, orig=0.0)
     for m, a in sorted(agg.items()):
-        lines.append(f"| Anthropic | {m} | {a['calls']} | {a['cached']} | {a['inp']:,} | {a['out']:,} | {a['cr']:,} | "
-                     f"{a['inp'] + a['out'] + a['cr']:,} | {a['cost']:.4f} |")
+        lines.append(f"| Anthropic | {m} | {a['calls']} | {a['calls'] - a['cached']} | {a['cached']} | {a['inp']:,} | "
+                     f"{a['out']:,} | {a['cr']:,} | {a['cost']:.4f} | {a['orig']:.4f} |")
         for k in tot:
             tot[k] += a[k]
-    lines.append(f"| **Total** | | {tot['calls']} | {tot['cached']} | {tot['inp']:,} | {tot['out']:,} | {tot['cr']:,} | "
-                 f"{tot['inp'] + tot['out'] + tot['cr']:,} | {tot['cost']:.4f} |")
+    lines.append(f"| **Total** | | {tot['calls']} | {tot['calls'] - tot['cached']} | {tot['cached']} | {tot['inp']:,} | "
+                 f"{tot['out']:,} | {tot['cr']:,} | {tot['cost']:.4f} | {tot['orig']:.4f} |")
     return lines, tot
 
 
@@ -76,18 +97,33 @@ def build_usage_report(calls_path, judge_calls_path, n_requests, calls_label=Non
         L += ["", "Call log is empty; no model calls were recorded."]
     else:
         calls, dropped = scope_calls(calls, case_ids)
+        calls = dedupe_media(calls)
         table, tot = _table(calls)
         if dropped:
             L += ["", f"Counted only calls for the {n_requests} evaluated requests plus the {MEDIA_LABEL}; "
                       f"{dropped} logged calls for other case ids (e.g. sample runs) are excluded."]
+        media = [c for c in calls if not _is_case_call(c)]
         total_tokens = tot["inp"] + tot["out"] + tot["cr"]
-        L += ["", *table, "",
-              f"- Total model calls: {tot['calls']} ({tot['cached']} served from cache)",
-              f"- Total tokens: {total_tokens:,} (input {tot['inp']:,}, output {tot['out']:,}, cache-read {tot['cr']:,})",
-              f"- Total estimated cost: ${tot['cost']:.4f}"]
+        fresh = tot["calls"] - tot["cached"]
+        L += ["", "Fresh calls went to the API in this run and are billed at the cost shown. Cache-replayed calls "
+                  "were served from the on-disk response cache (no API call, $0 in this run); their original cost "
+                  "is what the call cost when it was first made. Token counts cover fresh calls only.",
+              "", *table, "",
+              f"- Total model calls: {tot['calls']} ({fresh} fresh API calls, {tot['cached']} replayed from cache)",
+              f"- Fresh-call tokens: {total_tokens:,} (input {tot['inp']:,}, output {tot['out']:,}, "
+              f"cache-read {tot['cr']:,})",
+              f"- Cost of fresh calls in this run: ${tot['cost']:.4f}",
+              f"- Original cost of cache-replayed calls: ${tot['orig']:.4f}",
+              f"- Total estimated cost: ${tot['cost'] + tot['orig']:.4f} (fresh plus original cost of replayed calls, "
+              "i.e. the cost of this run on a cold cache)"]
+        if media:
+            m_fresh = sum(1 for c in media if not c.get("cached"))
+            m_cost = sum(_orig(c) for c in media)
+            L += [f"- {MEDIA_LABEL.capitalize()}: {len(media)} creatives described once each "
+                  f"({m_fresh} fresh, {len(media) - m_fresh} from the media cache), original cost ${m_cost:.4f}"]
         if n_requests:
-            L += [f"- Average tokens per request: {total_tokens / n_requests:,.0f}",
-                  f"- Estimated cost per request: ${tot['cost'] / n_requests:.5f}"]
+            L += [f"- Average fresh-call tokens per request: {total_tokens / n_requests:,.0f}",
+                  f"- Estimated cost per request (cold cache): ${(tot['cost'] + tot['orig']) / n_requests:.5f}"]
     L += ["", "## Evaluator judge calls"]
     jc = read_calls(judge_calls_path)
     if not jc:

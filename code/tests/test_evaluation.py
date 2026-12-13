@@ -123,7 +123,7 @@ def test_usage_report_totals(tmp_path):
     p.write_text(json.dumps({"model": "m", "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 0,
                              "cost_usd": 1.0, "cached": False}) + "\n", encoding="utf-8")
     txt = usage.build_usage_report(p, tmp_path / "x", 2)
-    assert "| Anthropic | m | 1 |" in txt and "Average tokens per request: 75" in txt
+    assert "| Anthropic | m | 1 | 1 | 0 |" in txt and "Average fresh-call tokens per request: 75" in txt
 
 
 def test_usage_report_scoped_to_requests(tmp_path):
@@ -138,3 +138,20 @@ def test_usage_report_scoped_to_requests(tmp_path):
     assert "| Anthropic | m (one-time media pass) | 1 |" in txt
     assert "Total model calls: 3" in txt and "1 logged calls for other case ids" in txt
     assert "Total estimated cost: $2.5000" in txt
+
+
+def test_usage_report_fresh_vs_replayed_and_media_once(tmp_path):
+    p = tmp_path / "c.jsonl"
+    rows = [{"case_id": "case_1", "model": "m", "input_tokens": 100, "output_tokens": 0, "cost_usd": 1.0,
+             "cached": False},
+            {"case_id": "case_2", "model": "m", "cost_usd": 0.0, "cached": True, "original_cost_usd": 2.0},
+            {"case_id": "media/a.png", "purpose": "describe_media", "model": "m", "cost_usd": 0.0,
+             "cached": True, "original_cost_usd": 0.25},
+            {"case_id": "media/a.png", "purpose": "describe_media", "model": "m", "cost_usd": 0.0,
+             "cached": True, "original_cost_usd": 0.25}]
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    txt = usage.build_usage_report(p, tmp_path / "x", 2, case_ids=["case_1", "case_2"])
+    assert "Cost of fresh calls in this run: $1.0000" in txt
+    assert "Original cost of cache-replayed calls: $2.2500" in txt
+    assert "Total estimated cost: $3.2500" in txt
+    assert "1 creatives described once each (0 fresh, 1 from the media cache), original cost $0.2500" in txt
