@@ -114,7 +114,9 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
                               ungoverned=ungoverned_pairs(visible_limits, req["as_of"], limits))
-    creative_checks = perception.check_creative_conditions(llm, tb, limits, pairs, fallbacks)
+    spec["creative_requirement"] = perception.requirement_grounded(spec.get("creative_requirement"), req["question"])
+    creative_checks = perception.check_creative_conditions(llm, tb, limits, pairs, fallbacks, terms,
+                                                           spec["creative_requirement"])
     for (ad, sid), chk in creative_checks.items():
         if chk.get("satisfied") is False:
             constraints.creative_blocked[(ad, sid)] = f"creative condition not met: {chk.get('evidence', '')}"[:200]
@@ -171,6 +173,11 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
                       for lim in limits.values()],
         "limit_terms": terms, "shared_caps_applied": shared, "block_projections": projections,
         **({"reference_deliveries": ref_verdicts} if ref_verdicts else {}),
+        **({"request_creative_requirement": spec["creative_requirement"],
+            "request_creative_checks": [{"ad_id": a, "scope_id": s, "meets_requirement": c.get("satisfied"),
+                                         "evidence": c.get("evidence")}
+                                        for (a, s), c in creative_checks.items() if c.get("source") == "request"]}
+           if any(c.get("source") == "request" for c in creative_checks.values()) else {}),
         "allocations": alloc, "unallocated_usd": unallocated,
         "completed_comparisons": ab, "proposed_tests": tests,
         "ads": {a: {k: ds.ads[a].get(k) for k in ("ad_copy", "cta", "media_path", "ad_source", "brand")}

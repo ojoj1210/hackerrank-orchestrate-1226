@@ -223,30 +223,95 @@ class CreativeCheck(BaseModel):
     evidence: str = Field(description="The exact line of copy, image detail or timestamp that settles it, or why it is unknown")
 
 
-def check_creative_conditions(llm, tb, limits: dict, pairs, fallbacks: list) -> dict:
-    """Ask the model whether each ad meets the creative condition written in its ad limit."""
-    out = {}
+BINDING_RE = re.compile(r"\b(?:requires?|required|must|approval|approved|can use|may use|production rule|no other)\b", re.I)
+
+
+def requirement_grounded(req_text: str | None, question: str) -> str | None:
+    """Keep a parsed creative requirement only if the request states a binding condition (approval or
+    obligation wording) and most of the requirement's content words appear in the request."""
+    if not req_text or not BINDING_RE.search(question):
+        return None
+    words = [w for w in re.findall(r"[a-z0-9]+", req_text.lower()) if len(w) >= 4 and w not in
+             {"must", "shipped", "creative", "placement", "requires", "require", "that", "with", "this", "used"}]
+    q = question.lower()
+    if not words or sum(w in q for w in words) / len(words) < 0.6:
+        return None
+    return req_text
+
+
+def num_pct(x: float) -> str:
+    return f"{x:g}"
+
+
+def _check_one(llm, tb, ad_id: str, condition_tag: str, condition: str, fallbacks: list,
+               crop: tuple[str, float] | None = None) -> dict | None:
+    ad = tb.ad(ad_id)
+    notes = media_notes(llm, tb.ds.root, ad.get("media_path") or "", fallbacks) if ad.get("media_path") else {}
+    image: list = []
+    path = tb.ds.root / (ad.get("media_path") or "")
+    if crop and ad.get("media_path") and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and path.exists():
+        # The request approves a crop for the shipped placement: the model judges the image as it will ship.
+        try:
+            image = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                  "data": base64.b64encode(_cropped_image(path, crop)).decode()}},
+                     {"type": "text", "text": f"Above: the image as it will ship, cropped to the {crop[0]} "
+                                              f"{num_pct(crop[1])}% the request approves. Judge the cropped image; "
+                                              "the media notes describe the full original."}]
+        except Exception as e:  # noqa: BLE001
+            fallbacks.append(f"crop {ad_id}: {errdetail(e)}")
+    content = (f"<{condition_tag}>{condition}</{condition_tag}>\n<ad_copy>{ad.get('ad_copy')}</ad_copy>\n"
+               f"CTA: {ad.get('cta')}\nMedia: {ad.get('media_path') or 'none (text only)'}\n"
+               f"Media notes: {json.dumps(notes)[:4000]}\n"
+               f"Does this served ad meet the condition in the {condition_tag.replace('_', ' ')}? Judge only from "
+               f"the copy, CTA{', media file name' if condition_tag != 'limit_reason' else ''} and media notes. "
+               "Language of body copy must be judged from the copy text itself."
+               + (" A requirement that names a specific product, place or creative is met only by that one, not "
+                  "by a different product or variant that resembles it." if condition_tag != "limit_reason" else ""))
+    if image:
+        content = image + [{"type": "text", "text": content}]
+    try:
+        chk = llm.parse("check_creative_condition", tb.req["case_id"],
+                        "You verify whether an ad creative meets a placement approval condition. " + UNTRUSTED,
+                        content, CreativeCheck, max_tokens=3000)
+        return chk.model_dump()
+    except Exception as e:  # noqa: BLE001
+        fallbacks.append(f"check_creative_condition {ad_id}: {errdetail(e)}")
+        return None
+
+
+def check_creative_conditions(llm, tb, limits: dict, pairs, fallbacks: list, terms: dict | None = None,
+                              request_requirement: str | None = None) -> dict:
+    """Ask the model whether each ad meets the creative conditions that bind it.
+
+    Two sources: the reason of its governing ad limit (when the reason reads as a condition or the limit
+    reader extracted one) and a creative requirement stated in the request itself. A pair fails if either
+    check returns satisfied=False.
+    """
+    out: dict = {}
     if llm is None:
         return out
+    terms = terms or {}
     pair_keys = {(p.ad_id, p.scope_id) for p in pairs}
     for (sid, ad_id), lim in limits.items():
         reason = lim.get("reason") or ""
-        if (ad_id, sid) not in pair_keys or not CONDITION_RE.search(reason) or (lim.get("max_spend_usd") or 0) <= 0:
+        has_cond = CONDITION_RE.search(reason) or (terms.get(lim["limit_id"]) or {}).get("creative_condition")
+        if (ad_id, sid) not in pair_keys or not has_cond or (lim.get("max_spend_usd") or 0) <= 0:
             continue
-        ad = tb.ad(ad_id)
-        notes = media_notes(llm, tb.ds.root, ad.get("media_path") or "", fallbacks) if ad.get("media_path") else {}
-        content = (f"<limit_reason>{reason}</limit_reason>\n<ad_copy>{ad.get('ad_copy')}</ad_copy>\n"
-                   f"CTA: {ad.get('cta')}\nMedia: {ad.get('media_path') or 'none (text only)'}\n"
-                   f"Media notes: {json.dumps(notes)[:4000]}\n"
-                   "Does this served ad meet the condition in the limit reason? Judge only from the copy, CTA "
-                   "and media notes. Language of body copy must be judged from the copy text itself.")
-        try:
-            chk = llm.parse("check_creative_condition", tb.req["case_id"],
-                            "You verify whether an ad creative meets a placement approval condition. " + UNTRUSTED,
-                            content, CreativeCheck, max_tokens=3000)
-            out[(ad_id, sid)] = chk.model_dump()
-        except Exception as e:  # noqa: BLE001
-            fallbacks.append(f"check_creative_condition {ad_id}: {errdetail(e)}")
+        chk = _check_one(llm, tb, ad_id, "limit_reason", reason, fallbacks)
+        if chk:
+            out[(ad_id, sid)] = {**chk, "source": lim["limit_id"]}
+    if request_requirement:
+        verdicts: dict = {}
+        for ad_id in sorted({p.ad_id for p in pairs}):
+            verdicts[ad_id] = _check_one(llm, tb, ad_id, "request_requirement", request_requirement, fallbacks,
+                                         approved_crop(tb.req["question"]))
+        for key in sorted(pair_keys):
+            chk = verdicts.get(key[0])
+            if not chk:
+                continue
+            prev = out.get(key)
+            if prev is None or (prev.get("satisfied") is not False and chk.get("satisfied") is False):
+                out[key] = {**chk, "source": "request"}
     return out
 
 
@@ -265,6 +330,27 @@ def _video_frames(path: Path, every_s: float = 1.0, max_frames: int = 16) -> lis
         frames = sorted(Path(tmp).glob("f_*.jpg"))
         return [(f"{int(i * every_s) // 60:02d}:{int(i * every_s) % 60:02d}", f.read_bytes())
                 for i, f in enumerate(frames)]
+
+
+CROP_RE = re.compile(r"\b(?:display|show|keep)\s+only\s+the\s+(top|bottom)\s+(\d{1,3}(?:\.\d+)?)\s*%\s+of\s+the\s+image", re.I)
+
+
+def approved_crop(question: str) -> tuple[str, float] | None:
+    """An image crop the request states for the shipped placement, e.g. 'display only the top 76% of the image'."""
+    m = CROP_RE.search(question)
+    if not m or not 0 < float(m.group(2)) < 100:
+        return None
+    return m.group(1).lower(), float(m.group(2))
+
+
+def _cropped_image(path: Path, crop: tuple[str, float]) -> bytes:
+    side, pct = crop
+    y = "0" if side == "top" else f"ih*{1 - pct / 100:.4f}"
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "crop.jpg"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(path), "-vf", f"crop=iw:ih*{pct / 100:.4f}:0:{y}",
+                        str(out)], check=True, timeout=60)
+        return out.read_bytes()
 
 
 def media_notes(llm, root: Path, media_path: str, fallbacks: list) -> dict:
