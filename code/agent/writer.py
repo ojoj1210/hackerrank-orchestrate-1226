@@ -108,7 +108,9 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         return _template(facts)
     blob = json.dumps(facts, default=str)
     content = (f"<request>{facts['question']}</request>\nFacts (JSON, computed by code):\n{blob[:60000]}\n\n"
-               "Write: creative_recommendations (only if the request or evidence calls for one; [] otherwise), "
+               "Write: creative_recommendations (exactly one per proposed test design, naming the element that test varies with its "
+               "timestamp/image/copy reference and source_id; also one if the request explicitly asks for a creative edit; "
+               "otherwise [] - never list generic suggestions), "
                f"analyzed (one per completed comparison id: {[c['comparison_id'] for c in facts['completed_comparisons']]}), "
                f"proposed (exactly {len(facts['proposed_tests'])} test design(s)), evidence_notes, rationale.")
     try:
