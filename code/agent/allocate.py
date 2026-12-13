@@ -15,14 +15,35 @@ class Constraints:
     creative_blocked: dict[tuple[str, str], str] = field(default_factory=dict)  # (ad, scope) -> reason
 
 
-def latest_limits(limits: list[dict], as_of: str) -> dict[tuple[str, str], dict]:
-    """The controlling ad limit per (scope, ad): latest visible one already in effect."""
+def latest_limits(limits: list[dict], as_of: str, terms: dict | None = None) -> dict[tuple[str, str], dict]:
+    """The governing ad limit per (scope, ad).
+
+    With interpreted terms, the latest limit classed 'current' governs; otherwise
+    the latest visible limit already in effect.
+    """
+    terms = terms or {}
     out: dict[tuple[str, str], dict] = {}
-    for r in sorted(limits, key=lambda r: (r.get("reported_on") or "", r["limit_id"])):
+    for r in sorted(limits, key=lambda r: (r.get("effective_on") or "", r.get("reported_on") or "", r["limit_id"])):
         if (r.get("effective_on") or "") > as_of:
             continue
-        out[(r["scope_id"], r["ad_id"])] = r
+        st = (terms.get(r["limit_id"]) or {}).get("status", "current")
+        if st in ("current",) or (r["scope_id"], r["ad_id"]) not in out and st not in ("future", "superseded"):
+            out[(r["scope_id"], r["ad_id"])] = r
     return out
+
+
+def current_shared_caps(shared_caps: list[dict], as_of: str) -> list[dict]:
+    """Per covered ad set, the latest cap already effective at as_of."""
+    best: dict[frozenset, dict] = {}
+    for c in shared_caps or []:
+        if not c.get("ad_ids") or c.get("max_usd") is None:
+            continue
+        if (c.get("effective_on") or "") > as_of:
+            continue
+        k = frozenset(c["ad_ids"])
+        if k not in best or (c.get("effective_on") or "") >= (best[k].get("effective_on") or ""):
+            best[k] = c
+    return list(best.values())
 
 
 def fundability(p: PairMetric, limit: dict | None, c: Constraints) -> list[str]:
@@ -55,7 +76,8 @@ def rank_key(objective: str):
 
 
 def allocate(pairs: list[PairMetric], eligible_scopes: list[dict], limits: dict[tuple[str, str], dict],
-             budget: float, objective: str, c: Constraints) -> tuple[list[dict], float, dict]:
+             budget: float, objective: str, c: Constraints,
+             shared_caps: list[dict] | None = None) -> tuple[list[dict], float, dict]:
     """Greedy allocation in rank order: amount = min(ad limit, scope room, budget left)."""
     caps = {s["scope_id"]: s.get("max_spend_usd") for s in eligible_scopes}
     room = {sid: (cap if cap is not None else float("inf")) for sid, cap in caps.items()}
@@ -72,18 +94,82 @@ def allocate(pairs: list[PairMetric], eligible_scopes: list[dict], limits: dict[
 
     left = float(budget)
     allocations = []
+    shared = [{"ads": set(sc["ad_ids"]), "room": float(sc["max_usd"])} for sc in shared_caps or []]
     for p in fundable:
         if left <= 0:
             reasons[(p.ad_id, p.scope_id)] = ["budget exhausted"]
             continue
         lim = limits.get((p.scope_id, p.ad_id))
         ad_cap = lim["max_spend_usd"] if lim else float("inf")
-        amount = min(ad_cap, room.get(p.scope_id, float("inf")), left)
+        groups = [g for g in shared if p.ad_id in g["ads"]]
+        amount = min([ad_cap, room.get(p.scope_id, float("inf")), left] + [g["room"] for g in groups])
         if amount <= 0:
             reasons[(p.ad_id, p.scope_id)] = ["no room left in scope"]
             continue
         allocations.append({"ad_variant_id": p.ad_id, "scope": {"scope_id": p.scope_id},
                             "allocation_usd": num(amount)})
         room[p.scope_id] = room.get(p.scope_id, float("inf")) - amount
+        for g in groups:
+            g["room"] -= amount
         left -= amount
     return allocations, num(left), reasons
+
+
+def allocate_block(pairs: list[PairMetric], eligible_scopes: list[dict], limits: dict[tuple[str, str], dict],
+                   terms: dict, budget: float, req: dict, c: Constraints) -> tuple[list[dict], float, dict, list[dict]]:
+    """Book at most one whole block: project whole outcomes at the block price, pick the best.
+
+    projected = floor(block_price / historical_spend * historical_outcomes); for net value,
+    projected * (contribution - incentive) - block_price must be positive.
+    """
+    import math
+    objective = req["objective"]
+    incentive = float(req.get("incentive_cost_usd") or 0)
+    value = float(req.get("outcome_value_usd") or 0)
+    caps = {s["scope_id"]: s.get("max_spend_usd") for s in eligible_scopes}
+    reasons, options = {}, []
+    for p in pairs:
+        lim = limits.get((p.scope_id, p.ad_id))
+        r = fundability(p, lim, c)
+        price = lim["max_spend_usd"] if lim else None
+        if price is None:
+            r = r + ["no signed block price"]
+        elif price > budget + 1e-9:
+            r = r + [f"block ${num(price)} exceeds budget ${num(budget)}"]
+        elif caps.get(p.scope_id) is not None and price > caps[p.scope_id] + 1e-9:
+            r = r + [f"block ${num(price)} exceeds scope cap"]
+        proj = None
+        if price is not None and p.outcomes is not None and p.spend:
+            proj = math.floor(price / p.spend * p.outcomes + 1e-9)
+            t = terms.get(lim["limit_id"], {}) if lim else {}
+            contrib = t.get("contribution_per_outcome_usd")
+            per = (contrib if contrib is not None else value) - incentive
+            net = proj * per - price
+            options.append({"pair": p, "price": price, "projected_outcomes": proj,
+                            "projected_net_value": num(net) if objective == "net_value" else None,
+                            "contribution_per_outcome_usd": contrib, "limit_id": lim["limit_id"]})
+            if objective == "net_value" and net <= 0:
+                r = r + [f"projected net value ${num(net)} not positive"]
+            if proj <= 0:
+                r = r + ["projects zero outcomes"]
+        reasons[(p.ad_id, p.scope_id)] = r
+    ok = [o for o in options if not reasons[(o["pair"].ad_id, o["pair"].scope_id)]]
+    if objective == "net_value":
+        ok.sort(key=lambda o: -o["projected_net_value"])
+    elif objective == "max_confirmed_outcomes":
+        ok.sort(key=lambda o: (-o["projected_outcomes"], o["price"]))
+    else:
+        ok.sort(key=lambda o: o["price"] / o["projected_outcomes"])
+    alloc = []
+    if ok:
+        b = ok[0]
+        alloc = [{"ad_variant_id": b["pair"].ad_id, "scope": {"scope_id": b["pair"].scope_id},
+                  "allocation_usd": num(b["price"])}]
+        for o in ok[1:]:
+            reasons[(o["pair"].ad_id, o["pair"].scope_id)] = ["alternative block ranked lower"]
+    left = budget - sum(a["allocation_usd"] for a in alloc)
+    proj = [{"ad_variant_id": o["pair"].ad_id, "scope_id": o["pair"].scope_id, "block_price_usd": num(o["price"]),
+             "projected_outcomes": o["projected_outcomes"], "projected_net_value": o["projected_net_value"],
+             "contribution_per_outcome_usd": o["contribution_per_outcome_usd"], "limit_id": o["limit_id"]}
+            for o in options]
+    return alloc, num(left), reasons, proj

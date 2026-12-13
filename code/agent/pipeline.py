@@ -1,7 +1,7 @@
 """Run one request end to end: tools -> perception -> engine -> writer -> guards."""
 from __future__ import annotations
 
-from .allocate import Constraints, allocate, latest_limits
+from .allocate import Constraints, allocate, allocate_block, current_shared_caps, latest_limits
 from .data import Dataset, Toolbox, Trace
 from .experiments import analyze_ab, test_feasibility
 from .guards import check_row
@@ -49,6 +49,22 @@ def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, sco
     return refs
 
 
+def _decision_metrics(pairs, projections) -> list[dict]:
+    proj = {(p["ad_variant_id"], p["scope_id"]): p for p in projections}
+    out = []
+    for p in pairs:
+        m = p.as_decision_metric()
+        pr = proj.get((p.ad_id, p.scope_id))
+        if pr:
+            m["projection"] = {"status": "projected", "block_price_usd": pr["block_price_usd"],
+                               "projected_outcomes": pr["projected_outcomes"]}
+            if pr["projected_net_value"] is not None:
+                m["projection"]["projected_net_value_usd"] = pr["projected_net_value"]
+                m["projection"]["contribution_per_outcome_usd"] = pr["contribution_per_outcome_usd"]
+        out.append(m)
+    return out
+
+
 def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     trace = Trace(req["case_id"])
     tb = Toolbox(ds, req, trace)
@@ -59,7 +75,9 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     pairs, rec = compute_pairs(tb)
     eligible = rec["eligible"]
     elig_ids = [s["scope_id"] for s in eligible]
-    limits = latest_limits(tb.ad_limits(elig_ids), req["as_of"])
+    visible_limits = tb.ad_limits(elig_ids)
+    terms = perception.interpret_limits(llm, req, visible_limits, fallbacks)
+    limits = latest_limits(visible_limits, req["as_of"], terms)
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
                               excluded_ads=set(spec.get("excluded_ad_ids") or []),
@@ -69,8 +87,14 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
         if chk.get("satisfied") is False:
             constraints.creative_blocked[(ad, sid)] = f"creative condition not met: {chk.get('evidence', '')}"[:200]
 
-    alloc, unallocated, reasons = allocate(pairs, eligible, limits, float(req["budget_usd"]),
-                                           req["objective"], constraints)
+    projections: list[dict] = []
+    shared = current_shared_caps(spec.get("shared_caps") or [], req["as_of"])
+    if spec.get("booking_mode") == "one_full_block":
+        alloc, unallocated, reasons, projections = allocate_block(pairs, eligible, limits, terms,
+                                                                  float(req["budget_usd"]), req, constraints)
+    else:
+        alloc, unallocated, reasons = allocate(pairs, eligible, limits, float(req["budget_usd"]),
+                                               req["objective"], constraints, shared)
     fundable = {k for k, r in reasons.items() if not r or r == ["budget exhausted"] or r == ["no room left in scope"]}
 
     all_scope_dids = [d["delivery_id"] for d in tb.deliveries([s["scope_id"] for s in rec["scopes"]])]
@@ -81,7 +105,17 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     segments = tb.segments(seg_dids) if seg_dids else []
 
     tests = []
+    test_terms = [t for t in terms.values() if t.get("test_cost_per_arm_usd") is not None and t["status"] != "superseded"]
     for t in spec.get("proposed_tests") or []:
+        t = dict(t)
+        if t.get("cost_per_arm_usd") is None and test_terms:
+            tt = test_terms[-1]
+            t["cost_per_arm_usd"] = tt["test_cost_per_arm_usd"]
+            t["one_time_fees_usd"] = t.get("one_time_fees_usd") or tt.get("test_one_time_fee_usd")
+            t["start_date"] = t.get("start_date") or tt.get("test_start_date")
+            if tt.get("test_result_days") and not (t.get("delivery_days") or t.get("reporting_days")):
+                t["delivery_days"] = tt["test_result_days"]
+            t["priced_from"] = tt["limit_id"]
         tests.append({**t, "feasibility": test_feasibility(t, unallocated, req["as_of"])})
 
     limits_used = {}
@@ -102,6 +136,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
                                                  "effective_on", "reason")},
                        "creative_check": creative_checks.get((lim["ad_id"], lim["scope_id"]))}
                       for lim in limits.values()],
+        "limit_terms": terms, "shared_caps_applied": shared, "block_projections": projections,
         "allocations": alloc, "unallocated_usd": unallocated,
         "completed_comparisons": ab, "proposed_tests": tests,
         "ads": {a: {k: ds.ads[a].get(k) for k in ("ad_copy", "cta", "media_path", "ad_source", "brand")}
@@ -135,7 +170,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
         "case_id": req["case_id"],
         "allocations_json": alloc,
         "unallocated_budget_usd": unallocated,
-        "decision_metrics_json": [p.as_decision_metric() for p in pairs],
+        "decision_metrics_json": _decision_metrics(pairs, projections),
         "creative_recommendations_json": text["creative_recommendations"],
         "comparisons_json": comparisons,
         "evidence_refs_json": refs,
@@ -159,6 +194,8 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
                    "secondary": p.secondary, "fundable": not reasons[(p.ad_id, p.scope_id)],
                    "reasons": reasons[(p.ad_id, p.scope_id)]} for p in pairs],
         "creative_checks": {f"{a}@{s}": v for (a, s), v in creative_checks.items()},
+        "limit_terms": terms, "governing_limits": {f"{a}@{s}": l["limit_id"] for (s, a), l in limits.items()},
+        "block_projections": projections, "shared_caps_applied": shared,
         "allocations": row["allocations_json"], "guards": guards, "llm_fallbacks": fallbacks,
     }
     return row, trace_out
