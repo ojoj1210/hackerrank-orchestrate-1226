@@ -38,3 +38,4 @@ code/agent_traces/
 .superpowers/
 agent-trace/
 code/evaluation/.judge_cache/
+submission/
