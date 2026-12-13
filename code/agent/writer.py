@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -61,40 +62,55 @@ SYSTEM = ("You are a performance-marketing analyst writing the text parts of a b
           "offer and spend fixed and vary one element. Be concise and plain. Quote numbers exactly as they appear in the facts. " + UNTRUSTED)
 
 
+def _norm(x) -> str:
+    """One canonical string for a number: 2 dp half-up, trailing zeros dropped, no exponent."""
+    d = Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    t = format(d, "f").rstrip("0").rstrip(".")
+    return "0" if t in ("", "-0") else t
+
+
 def _numbers(text: str) -> set[str]:
-    return {n.rstrip(".").lstrip("0") or "0" for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
+    return {_norm(n) for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
 
 
-def _derived(nums: set[str]) -> set[str]:
-    """Simple derivations of fact numbers (differences, sums) rounded to 2 dp, so cushions and gaps may be quoted."""
-    vals = []
-    for n in nums:
-        try:
-            vals.append(float(n))
-        except ValueError:
-            pass
-    vals = sorted(set(vals))[:400]
+def _pool(facts: dict) -> list[float]:
+    """Decision numbers a rationale may combine: per-pair metrics, budget, allocations, unallocated."""
+    vals: list = [facts.get("unallocated_usd"), facts.get("request", {}).get("budget_usd")]
+    for p in facts.get("pairs", []):
+        vals += [p.get("spend"), p.get("outcomes"), (p.get("primary") or {}).get("value"),
+                 (p.get("secondary") or {}).get("value"), (p.get("secondary") or {}).get("limit")]
+    vals += [a.get("allocation_usd") for a in facts.get("allocations", [])]
     out = set()
-    for i, a in enumerate(vals):
-        for b in vals[i + 1:]:
-            for v in (b - a, a + b):
-                out.add(f"{round(v, 2):g}")
-                out.add(f"{round(v, 1):g}")
-                out.add(f"{round(v):g}")
+    for v in vals:
+        try:
+            out.add(float(v))
+        except (TypeError, ValueError):
+            pass
+    return sorted(out)
+
+
+def _derived(pool: list[float]) -> set[str]:
+    """Differences and ratios (also x100) of pool values, at 2 dp or at 1 dp when it is the exact 1-dp rounding."""
+    out = set()
+    for a in pool:
+        for b in pool:
+            cands = [abs(a - b)]
+            if b:
+                cands += [a / b, a / b * 100]
+            for v in cands:
+                for q in ("0.01", "0.1"):
+                    out.add(format(Decimal(repr(v)).quantize(Decimal(q), rounding=ROUND_HALF_UP), "f")
+                            .rstrip("0").rstrip(".") or "0")
     return out
 
 
-def _ungrounded(text: str, facts_blob: str) -> list[str]:
-    allowed = _numbers(facts_blob)
+def _ungrounded(text: str, facts: dict) -> list[str]:
+    allowed = _numbers(json.dumps(facts, default=str))
     extra = [n for n in sorted(_numbers(text)) if n not in allowed and len(n.replace(".", "")) > 1]
     if extra:
-        derived = _derived(allowed)
+        derived = _derived(_pool(facts))
         extra = [n for n in extra if n not in derived]
     return extra
-
-
-def _grounded(text: str, facts_blob: str) -> bool:
-    return len(_ungrounded(text, facts_blob)) <= 2
 
 
 def _template(facts: dict) -> dict:
@@ -148,7 +164,7 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         fallbacks.append(f"write_plan_text: {errdetail(e)}")
         return _template(facts)
     text = out.model_dump()
-    bad = _ungrounded(text["rationale"], blob)
+    bad = _ungrounded(text["rationale"], facts)
     if len(bad) > 2:
         fallbacks.append(f"write_plan_text: rationale ungrounded numbers {bad}")
         text["rationale"] = _template(facts)["rationale"]
