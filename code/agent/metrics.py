@@ -112,6 +112,12 @@ def metrics_for(req: dict, ad_id: str, scope_id: str, ds: list[dict],
     objective = req["objective"]
     sec_name = req["secondary_metric"]
     op, limit = req["secondary_operator"], float(req["secondary_limit_pct"])
+    if not ds:
+        return PairMetric(ad_id, scope_id, [], 0.0, None,
+                          {"name": objective, "value": None, "unit": PRIMARY_UNITS.get(objective, "USD"),
+                           "status": "unavailable", "_raw": None},
+                          {"name": sec_name, "value": None, "unit": "percent", "status": "unavailable",
+                           "operator": op, "limit": num(limit), "meets_limit": None})
 
     spend = sum(d["spend_usd"] or 0 for d in ds)
     o_reports, o_status, total_out = [], "confirmed", 0

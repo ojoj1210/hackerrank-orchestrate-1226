@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent.config import AGENT_MODEL, CALL_LOG, DATASET_DIR, REPO_ROOT, RUNS_DIR, TRACE_DIR, has_api_key  # noqa: E402
 from agent.data import Dataset, load_requests  # noqa: E402
 from agent.output import write_csv  # noqa: E402
-from agent.pipeline import run_case  # noqa: E402
+from agent.pipeline import failed_case, run_case  # noqa: E402
 
 
 def main() -> None:
@@ -55,7 +55,10 @@ def main() -> None:
     t0 = time.time()
 
     def one(req):
-        row, trace = run_case(ds, req, llm)
+        try:
+            row, trace = run_case(ds, req, llm)
+        except Exception as e:  # noqa: BLE001 - one bad case must not stop the other 499
+            row, trace = failed_case(req, e)
         (TRACE_DIR / f"{req['case_id']}.json").write_text(json.dumps(trace, indent=1, default=str), encoding="utf-8")
         return row, trace
 
@@ -65,7 +68,9 @@ def main() -> None:
     write_csv(rows, out)
     failed = sum(1 for _, t in results if not all(g["passed"] for g in t["guards"]))
     fb = sum(1 for _, t in results if t["llm_fallbacks"])
-    print(f"wrote {len(rows)} rows to {out} in {time.time() - t0:.0f}s; guard failures {failed}; cases with fallbacks {fb}")
+    errs = sum(1 for _, t in results if t.get("error"))
+    print(f"wrote {len(rows)} rows to {out} in {time.time() - t0:.0f}s; guard failures {failed}; "
+          f"cases with fallbacks {fb}; case errors {errs}")
 
 
 if __name__ == "__main__":

@@ -208,3 +208,31 @@ def test_evaluator_mirrors_controlling_rule():
     signed = {"reported_on": "2026-01-26", "measurement_definition": "Signed seven-day reconciliation."}
     export = {"reported_on": "2026-01-29", "measurement_definition": "Operational dashboard export. Rolling 14-day."}
     assert max([signed, export], key=controlling_key) is signed
+
+
+def test_metrics_for_no_deliveries_is_unavailable(reqs):
+    from agent.metrics import metrics_for
+    req = next(iter(reqs.values()))
+    m = metrics_for(req, "ad_x", "scope_x", [], {}, {})
+    assert m.primary["status"] == "unavailable" and m.secondary["status"] == "unavailable"
+    assert m.secondary["meets_limit"] is None
+
+
+def test_failed_case_leaves_budget_unallocated(reqs):
+    from agent.pipeline import failed_case
+    req = next(iter(reqs.values()))
+    row, trace = failed_case(req, RuntimeError("boom"))
+    assert row["allocations_json"] == [] and float(row["unallocated_budget_usd"]) == float(req["budget_usd"])
+    assert "boom" in trace["error"] and "unallocated" in row["rationale"]
+
+
+def test_test_timing_only_from_explicit_statements():
+    from agent.perception import validate_test_timing
+    q = ("Recommend a test. Credit one household when lines are active within seven days of the ad click. "
+         "Say whether both arms can report by January 31.")
+    t = validate_test_timing([{"result_needed_by": "2026-01-31", "reporting_days": 7}], q)[0]
+    assert t["result_needed_by"] == "2026-01-31" and t["reporting_days"] is None
+    t = validate_test_timing([{"result_needed_by": "2026-03-15"}], "Recommend a test and any stated review date.")[0]
+    assert t["result_needed_by"] is None
+    t = validate_test_timing([{"reporting_days": 3}], "Results need three days to settle after delivery.")[0]
+    assert t["reporting_days"] == 3

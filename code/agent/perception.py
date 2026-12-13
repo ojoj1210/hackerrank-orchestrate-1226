@@ -106,6 +106,57 @@ def validate_value_terms(terms: list[dict], q: str) -> list[dict]:
     return out or list(regex.values())
 
 
+_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+              "ten": 10, "eleven": 11, "twelve": 12, "fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30}
+_OUTCOME_WINDOW_RE = re.compile(r"\b(?:ad click|click|install|attributed|return window|returns window)\b", re.I)
+
+
+def date_stated(iso: str | None, text: str) -> bool:
+    """True if the ISO date is written in the text (ISO, 'January 31', 'Jan 31' or '31 January')."""
+    from datetime import date
+    try:
+        d = date.fromisoformat(iso or "")
+    except ValueError:
+        return False
+    pats = [iso, f"{d:%B} {d.day}", f"{d:%b} {d.day}", f"{d.day} {d:%B}", f"{d.day} {d:%b}"]
+    return any(re.search(rf"\b{re.escape(p)}\b", text) for p in pats)
+
+
+def _days_stated(n, text: str, context: str) -> bool:
+    """True if a sentence gives n days in a test timing context (not the outcome attribution window)."""
+    if n is None:
+        return False
+    for sent in re.split(r"(?<=[.;?!])\s+", text):
+        if not re.search(context, sent, re.I) or _OUTCOME_WINDOW_RE.search(sent):
+            continue
+        for tok in re.findall(r"\b(\d+|[a-z]+)[- ](?:business |calendar )?days?\b", sent, re.I):
+            if (int(tok) if tok.isdigit() else _NUM_WORDS.get(tok.lower())) == int(n):
+                return True
+    return False
+
+
+def validate_test_timing(tests: list[dict], q: str) -> list[dict]:
+    """Keep parsed test dates and day counts only when the request states them for the test.
+
+    result_needed_by must be a date written in the request (never the decision deadline column);
+    reporting and delivery days must come from a sentence about the test's reporting or delivery,
+    not from the outcome definition window.
+    """
+    out = []
+    for t in tests or []:
+        t = dict(t)
+        if t.get("result_needed_by") and not date_stated(t["result_needed_by"], q):
+            t["result_needed_by"] = None
+        if t.get("start_date") and not date_stated(t["start_date"], q):
+            t["start_date"] = None
+        if t.get("reporting_days") and not _days_stated(t["reporting_days"], q, r"report|settle|readout|result|mature"):
+            t["reporting_days"] = None
+        if t.get("delivery_days") and not _days_stated(t["delivery_days"], q, r"deliver|run|flight|serve|slot"):
+            t["delivery_days"] = None
+        out.append(t)
+    return out
+
+
 def _n(x) -> str:
     try:
         return f"{float(x):.2f}"
@@ -156,6 +207,7 @@ def parse_request(llm, req: dict, brief: str, fallbacks: list) -> dict:
                          content, RequestSpec, max_tokens=4000)
         out = spec.model_dump()
         out["value_terms"] = validate_value_terms(out.get("value_terms") or [], req["question"])
+        out["proposed_tests"] = validate_test_timing(out.get("proposed_tests") or [], req["question"])
         return out
     except Exception as e:  # noqa: BLE001 - any model failure falls back to deterministic parsing
         fallbacks.append(f"parse_request: {errdetail(e)}")

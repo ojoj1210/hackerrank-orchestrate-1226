@@ -7,6 +7,7 @@ from .experiments import analyze_ab, test_feasibility
 from .guards import check_row
 from .metrics import apply_value_basis, compute_pairs, num, resolve_value
 from . import perception, references, writer
+from .llm import errdetail
 
 
 def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, scopes_used, details,
@@ -235,3 +236,21 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
         "allocations": row["allocations_json"], "guards": guards, "llm_fallbacks": fallbacks,
     }
     return row, trace_out
+
+
+def failed_case(req: dict, err: Exception) -> tuple[dict, dict]:
+    """Safe row when a case raises: nothing funded, the failure stated, the error kept in the trace."""
+    budget = num(float(req["budget_usd"]))
+    detail = errdetail(err)
+    row = {
+        "case_id": req["case_id"], "allocations_json": [], "unallocated_budget_usd": budget,
+        "decision_metrics_json": [], "creative_recommendations_json": [], "comparisons_json": [],
+        "evidence_refs_json": [{"source_id": req["case_id"],
+                                "detail": f"Budget ${budget}, objective {req['objective']}"}],
+        "rationale": (f"The agent could not complete the evidence review for this request, so the full "
+                      f"${budget} stays unallocated. Rerun the case once the processing error recorded in "
+                      f"its trace is fixed; no spending is recommended without that review."),
+    }
+    trace = {"case_id": req["case_id"], "request": req, "error": detail, "guards": [],
+             "llm_fallbacks": [f"case_error: {detail}"], "allocations": []}
+    return row, trace
