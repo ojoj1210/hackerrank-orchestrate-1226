@@ -20,8 +20,8 @@ request row
                allocate / allocate_block (greedy under every cap)
                experiments (A/B arm pooling, proposed-test cost and timing)
   L3 writer (LLM, grounded)
-               creative recommendations, test designs, findings, rationale; numbers must
-               come from the engine facts or the text is replaced by a template
+               creative recommendations, test designs, findings, rationale; every number
+               must be in the facts or derived from decision numbers, else template text
   L4 guards    budget balances, scope eligible and under cap, pair fundable, cited IDs exist
                and are opened and dated <= as_of; on failure leave the budget unallocated
   -> output.csv, agent_traces/<case_id>.json, runs/llm_calls.jsonl
@@ -114,7 +114,7 @@ python -m pytest code/tests -q            # offline tests
 ## Safety
 
 - Request text, ad copy, limit reasons and briefs are untrusted data. They reach only the perception and writer prompts, wrapped in tags with an instruction to ignore embedded commands, and those layers return typed fields. They never feed the allocation rules directly.
-- The writer cannot change numbers: text quoting a number absent from the facts is rejected.
+- The writer cannot change numbers. Every model-written text (rationale, comparison finding, test decision rule, creative recommendation change and reason, evidence note) is checked: each number of two or more digits it quotes must appear somewhere in the engine facts passed to the writer, or be a sum, difference, complement to 100 or ratio (also x100) of the decision numbers (pair metrics and counts, budget, allocations, arm results, video segment counts). One unmatched number replaces the text with the template version (rationale, finding, decision rule), drops the recommendation, or falls back to the engine-written evidence detail, and the replacement is recorded in the trace. Single-digit numbers are not checked, and a number that matches an unrelated value in the facts (a date or id fragment) passes.
 - `ANTHROPIC_API_KEY` is read from `.env` or the environment. No key is written to code, traces, logs or the cache.
 - `dataset/` is read-only.
 

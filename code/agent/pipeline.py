@@ -1,7 +1,7 @@
 """Run one request end to end: tools -> perception -> engine -> writer -> guards."""
 from __future__ import annotations
 
-from .allocate import Constraints, allocate, allocate_block, current_shared_caps, latest_limits
+from .allocate import Constraints, allocate, allocate_block, current_shared_caps, latest_limits, ungoverned_pairs
 from .data import Dataset, Toolbox, Trace
 from .experiments import analyze_ab, test_feasibility
 from .guards import check_row
@@ -114,7 +114,8 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
                               excluded_ads=set(spec.get("excluded_ad_ids") or []),
-                              excluded_scopes=set(spec.get("excluded_scope_ids") or []))
+                              excluded_scopes=set(spec.get("excluded_scope_ids") or []),
+                              ungoverned=ungoverned_pairs(visible_limits, req["as_of"], limits))
     creative_checks = perception.check_creative_conditions(llm, tb, limits, pairs, fallbacks)
     for (ad, sid), chk in creative_checks.items():
         if chk.get("satisfied") is False:
@@ -211,16 +212,28 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
         "evidence_refs_json": refs,
         "rationale": text["rationale"],
     }
-    guards = check_row(row, req, ds, fundable)
+    ad_caps = {(ad, sid): lim.get("max_spend_usd") for (sid, ad), lim in limits.items()}
+    guards = check_row(row, req, ds, fundable, ad_caps)
     if not all(g["passed"] for g in guards):
         hard = [g for g in guards if not g["passed"] and g["name"].split(":")[0] in
-                ("budget_balances", "scope_eligible", "pair_fundable", "scope_cap", "scope_in_case")]
+                ("budget_balances", "scope_eligible", "pair_fundable", "scope_cap", "scope_in_case", "ad_limit")]
         if hard:
-            row["allocations_json"], row["unallocated_budget_usd"] = [], num(float(req["budget_usd"]))
+            budget = num(float(req["budget_usd"]))
+            row["allocations_json"], row["unallocated_budget_usd"] = [], budget
             fallbacks.append("guard_fallback_unallocated")
+            names = sorted({g["name"] for g in hard})
+            row["rationale"] = (f"The computed plan failed the row checks ({', '.join(names)}), so nothing is "
+                                f"funded and the full ${budget} stays unallocated. The plan would change once "
+                                f"those checks pass on the same evidence.")
+            proposed = [c for c in row["comparisons_json"] if c.get("status") == "proposed"]
+            for c, t in zip(proposed, tests):
+                for k in ("estimated_cost_usd", "available_for_test_usd", "fits_budget", "shortfall_usd",
+                          "affordable_per_arm_usd"):
+                    c.pop(k, None)
+                c.update(test_feasibility(t, budget, req["as_of"]))
         row["evidence_refs_json"] = [r for r in row["evidence_refs_json"]
                                      if r["source_id"] in (req["case_id"],) or r["source_id"] in ds.ids]
-        guards = check_row(row, req, ds, fundable)
+        guards = check_row(row, req, ds, fundable, ad_caps)
 
     trace_out = {
         "case_id": req["case_id"], "request": req, "spec": spec, "tool_calls": trace.tool_calls,

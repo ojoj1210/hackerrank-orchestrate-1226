@@ -38,3 +38,9 @@ def test_values_below_one_match():
 
 def test_invented_numbers_rejected():
     assert len(bad("It will deliver 4321 outcomes at 77.7 percent with 913 extra orders.")) == 3
+
+
+def test_sums_and_complements_are_grounded():
+    assert _ungrounded("Together they spent 162 USD.", FACTS) == []
+    assert _ungrounded("Attendance was 93.75 percent.", FACTS) == []
+    assert _ungrounded("It cost 4321 USD.", FACTS) == ["4321"]

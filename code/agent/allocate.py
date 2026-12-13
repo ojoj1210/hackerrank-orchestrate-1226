@@ -13,6 +13,7 @@ class Constraints:
     excluded_ads: set[str] = field(default_factory=set)
     excluded_scopes: set[str] = field(default_factory=set)
     creative_blocked: dict[tuple[str, str], str] = field(default_factory=dict)  # (ad, scope) -> reason
+    ungoverned: set[tuple[str, str]] = field(default_factory=set)  # (scope, ad) with effective limits, none governing
 
 
 def latest_limits(limits: list[dict], as_of: str, terms: dict | None = None) -> dict[tuple[str, str], dict]:
@@ -30,6 +31,16 @@ def latest_limits(limits: list[dict], as_of: str, terms: dict | None = None) -> 
         if st in ("current",) or (r["scope_id"], r["ad_id"]) not in out and st not in ("future", "superseded"):
             out[(r["scope_id"], r["ad_id"])] = r
     return out
+
+
+def ungoverned_pairs(limits: list[dict], as_of: str, governing: dict) -> set[tuple[str, str]]:
+    """(scope, ad) pairs with a visible limit already in effect but no governing limit.
+
+    The interpreter classed every such limit superseded, future or backup; funding the pair
+    uncapped would ignore them, so it is blocked instead.
+    """
+    return {(r["scope_id"], r["ad_id"]) for r in limits
+            if (r.get("effective_on") or "") <= as_of and (r["scope_id"], r["ad_id"]) not in governing}
 
 
 def current_shared_caps(shared_caps: list[dict], as_of: str) -> list[dict]:
@@ -56,6 +67,8 @@ def fundability(p: PairMetric, limit: dict | None, c: Constraints) -> list[str]:
         reasons.append(f"secondary {s['status']}")
     elif not s["meets_limit"]:
         reasons.append(f"secondary {s['value']}% fails {s['operator']} {s['limit']}%")
+    if limit is None and (p.scope_id, p.ad_id) in c.ungoverned:
+        reasons.append("ad limits in effect but none governs today's booking")
     if limit is not None and (limit.get("max_spend_usd") or 0) <= 0:
         reasons.append(f"ad limit {limit['limit_id']} allows $0")
     if c.min_outcomes and (p.outcomes or 0) < c.min_outcomes:

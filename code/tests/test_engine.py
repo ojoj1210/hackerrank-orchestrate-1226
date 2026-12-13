@@ -236,3 +236,35 @@ def test_test_timing_only_from_explicit_statements():
     assert t["result_needed_by"] is None
     t = validate_test_timing([{"reporting_days": 3}], "Results need three days to settle after delivery.")[0]
     assert t["reporting_days"] == 3
+
+
+def test_pair_with_only_superseded_limits_is_blocked():
+    from agent.allocate import Constraints, fundability, latest_limits, ungoverned_pairs
+    from agent.metrics import PairMetric
+    lims = [{"limit_id": "ad-limit_1", "scope_id": "scope_1", "ad_id": "ad_1", "max_spend_usd": 50,
+             "effective_on": "2026-01-01", "reported_on": "2026-01-01"}]
+    terms = {"ad-limit_1": {"status": "superseded"}}
+    gov = latest_limits(lims, "2026-02-01", terms)
+    assert gov == {}
+    c = Constraints(ungoverned=ungoverned_pairs(lims, "2026-02-01", gov))
+    p = PairMetric("ad_1", "scope_1", ["d"], 10.0, 5,
+                   {"name": "cost_per_outcome", "value": 2, "status": "confirmed", "_raw": 2.0},
+                   {"name": "x", "value": 1, "status": "confirmed", "meets_limit": True})
+    assert any("none governs" in r for r in fundability(p, None, c))
+    future = [{**lims[0], "effective_on": "2026-03-01"}]
+    assert ungoverned_pairs(future, "2026-02-01", {}) == set()
+
+
+def test_guard_checks_governing_ad_limit(ds, reqs):
+    from agent.guards import check_row
+    req = next(iter(reqs.values()))
+    sid = next(s["scope_id"] for s in ds.scopes_by_case[req["case_id"]] if s.get("eligible") == 1)
+    budget = float(req["budget_usd"])
+    row = {"case_id": req["case_id"], "allocations_json": [{"ad_variant_id": "ad_1", "scope": {"scope_id": sid},
+                                                            "allocation_usd": 1.0}],
+           "unallocated_budget_usd": budget - 1.0, "decision_metrics_json": [], "creative_recommendations_json": [],
+           "comparisons_json": [], "evidence_refs_json": []}
+    g = {x["name"]: x["passed"] for x in check_row(row, req, ds, {("ad_1", sid)}, {("ad_1", sid): 0.5})}
+    assert g[f"ad_limit:ad_1@{sid}"] is False
+    g = {x["name"]: x["passed"] for x in check_row(row, req, ds, {("ad_1", sid)}, {("ad_1", sid): 5})}
+    assert g[f"ad_limit:ad_1@{sid}"] is True

@@ -62,6 +62,9 @@ SYSTEM = ("You are a performance-marketing analyst writing the text parts of a b
           "offer and spend fixed and vary one element. Be concise and plain. Quote numbers exactly as they appear in the facts. " + UNTRUSTED)
 
 
+MAX_UNGROUNDED = 0  # numbers a model-written text may quote that are neither in the facts nor derived
+
+
 def _norm(x) -> str:
     """One canonical string for a number: 2 dp half-up, trailing zeros dropped, no exponent."""
     d = Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -74,7 +77,8 @@ def _numbers(text: str) -> set[str]:
 
 
 def _pool(facts: dict) -> list[float]:
-    """Decision numbers a rationale may combine: per-pair metrics, budget, allocations, unallocated."""
+    """Decision numbers a text may combine: per-pair metrics and counts, budget, allocations, unallocated,
+    completed-test arm results and video segment counts."""
     vals: list = [facts.get("unallocated_usd"), facts.get("request", {}).get("budget_usd")]
     for p in facts.get("pairs", []):
         vb = p.get("value_basis") or {}
@@ -82,8 +86,15 @@ def _pool(facts: dict) -> list[float]:
                  (p.get("primary") or {}).get("value"), (p.get("secondary") or {}).get("value"),
                  (p.get("secondary") or {}).get("limit"), vb.get("value_per_outcome_usd"),
                  vb.get("incentive_per_outcome_usd")]
+        vals += list(p.get("secondary_counts") or []) + list((p.get("funnel") or {}).values())
     for r in facts.get("reference_deliveries", []):
         vals += [r.get("spend_usd"), r.get("qualifying_outcomes")]
+    for c in facts.get("completed_comparisons", []):
+        for a in c.get("arms", []):
+            vals += [a.get("spend_usd"), a.get("qualifying_outcomes"), (a.get("primary") or {}).get("value"),
+                     (a.get("secondary") or {}).get("value"), *(a.get("secondary_counts") or [])]
+    for sg in facts.get("video_segments", []):
+        vals += [sg.get("playbacks_at_start"), sg.get("playbacks_at_end"), sg.get("cta_clicks")]
     vals += [a.get("allocation_usd") for a in facts.get("allocations", [])]
     out = set()
     for v in vals:
@@ -95,11 +106,11 @@ def _pool(facts: dict) -> list[float]:
 
 
 def _derived(pool: list[float]) -> set[str]:
-    """Differences and ratios (also x100) of pool values, at 2 dp or at 1 dp when it is the exact 1-dp rounding."""
+    """Sums, differences, complements to 100 and ratios (also x100) of pool values, at 2 dp or 1 dp."""
     out = set()
     for a in pool:
-        for b in pool:
-            cands = [abs(a - b)]
+        for b in [*pool, 100.0]:
+            cands = [abs(a - b), a + b]
             if b:
                 cands += [a / b, a / b * 100]
             for v in cands:
@@ -177,10 +188,11 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         fallbacks.append(f"write_plan_text: {errdetail(e)}")
         return _template(facts)
     text = out.model_dump()
+    tmpl = _template(facts)
     bad = _ungrounded(text["rationale"], facts)
-    if len(bad) > 2:
+    if len(bad) > MAX_UNGROUNDED:
         fallbacks.append(f"write_plan_text: rationale ungrounded numbers {bad}")
-        text["rationale"] = _template(facts)["rationale"]
+        text["rationale"] = tmpl["rationale"]
     valid_ids = {c["comparison_id"] for c in facts["completed_comparisons"]}
     seg_ids = {s["segment_report_id"] for s in facts["video_segments"]}
     recs = []
@@ -188,21 +200,43 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         r = {k: v for k, v in r.items() if v is not None or k == "ad_variant_id"}
         if r.get("source_id") and r["source_id"] not in seg_ids | set(facts["ads"]) | valid_ids:
             r.pop("source_id")
+        bad = _ungrounded(" ".join(str(r.get(k) or "") for k in ("proposed_change", "reason")), facts)
+        if len(bad) > MAX_UNGROUNDED:
+            fallbacks.append(f"write_plan_text: creative recommendation dropped, ungrounded numbers {bad}")
+            continue
         recs.append(r)
     proposed = text["proposed"][:len(facts["proposed_tests"])]
-    tmpl = _template(facts)
+    for i, t in enumerate(proposed):
+        bad = _ungrounded(t["decision_rule"], facts)
+        if len(bad) > MAX_UNGROUNDED:
+            fallbacks.append(f"write_plan_text: decision rule ungrounded numbers {bad}")
+            t["decision_rule"] = tmpl["proposed"][i]["decision_rule"]
     if len(proposed) < len(facts["proposed_tests"]):
         proposed += tmpl["proposed"][len(proposed):]
-    analyzed = {a["comparison_id"]: {"varied": a["varied"], "held_fixed": a["held_fixed"], "finding": a["finding"]}
-                for a in text["analyzed"] if a["comparison_id"] in valid_ids}
+    analyzed = {}
+    for a in text["analyzed"]:
+        if a["comparison_id"] not in valid_ids:
+            continue
+        finding = a["finding"]
+        bad = _ungrounded(finding, facts)
+        if len(bad) > MAX_UNGROUNDED:
+            fallbacks.append(f"write_plan_text: finding ungrounded numbers {bad}")
+            finding = tmpl["analyzed"][a["comparison_id"]]["finding"]
+        analyzed[a["comparison_id"]] = {"varied": a["varied"], "held_fixed": a["held_fixed"], "finding": finding}
     for cid, v in tmpl["analyzed"].items():
         analyzed.setdefault(cid, v)
+    notes = {}
+    for e in text["evidence_notes"]:
+        if _ungrounded(e["detail"], facts):
+            fallbacks.append(f"write_plan_text: evidence note for {e['source_id']} replaced by the engine detail")
+            continue
+        notes[e["source_id"]] = e["detail"]
     cited = [r.get("source_id") for r in recs if r.get("source_id")]
     return {
         "creative_recommendations": recs,
         "analyzed": analyzed,
         "proposed": proposed,
-        "evidence_details": {e["source_id"]: e["detail"] for e in text["evidence_notes"]},
+        "evidence_details": notes,
         "rationale": text["rationale"],
         "segments_cited": [c for c in cited if c in seg_ids],
         "ads_cited": sorted({r["ad_variant_id"] for r in recs if r.get("ad_variant_id")} | {c for c in cited if c in facts["ads"]}),

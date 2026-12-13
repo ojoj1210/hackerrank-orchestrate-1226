@@ -8,7 +8,9 @@ from .data import Dataset
 STATUSES = {"confirmed", "pending", "unavailable", "partial_window", "projected"}
 
 
-def check_row(row: dict, req: dict, ds: Dataset, fundable: set[tuple[str, str]]) -> list[dict]:
+def check_row(row: dict, req: dict, ds: Dataset, fundable: set[tuple[str, str]],
+              ad_caps: dict[tuple[str, str], float | None] | None = None) -> list[dict]:
+    """ad_caps maps (ad, scope) to the governing ad limit's max_spend_usd."""
     results = []
 
     def add(name: str, ok: bool, detail: str = "") -> None:
@@ -35,6 +37,13 @@ def check_row(row: dict, req: dict, ds: Dataset, fundable: set[tuple[str, str]])
         add(f"scope_eligible:{sid}", bool(s and s.get("eligible") == 1))
         add(f"pair_fundable:{ad}@{sid}", (ad, sid) in fundable)
         per_scope[sid] = per_scope.get(sid, 0) + a["allocation_usd"]
+    per_pair: dict[tuple[str, str], float] = {}
+    for a in row["allocations_json"]:
+        k = (a["ad_variant_id"], a["scope"]["scope_id"])
+        per_pair[k] = per_pair.get(k, 0) + a["allocation_usd"]
+    for (ad, sid), amt in per_pair.items():
+        cap = (ad_caps or {}).get((ad, sid))
+        add(f"ad_limit:{ad}@{sid}", cap is None or amt <= cap + 0.005, f"{amt} vs governing limit {cap}")
     for sid, amt in per_scope.items():
         cap = (scopes.get(sid) or {}).get("max_spend_usd")
         add(f"scope_cap:{sid}", cap is None or amt <= cap + 0.005, f"{amt} vs cap {cap}")
