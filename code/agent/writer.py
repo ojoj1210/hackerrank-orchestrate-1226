@@ -57,17 +57,43 @@ SYSTEM = ("You are a performance-marketing analyst writing the text parts of a b
           "Give a specific element credit only when a comparison isolates it. Cite exact timestamps "
           "(from video segment start/end ms or media timelines), image details or lines of copy. Propose tests only "
           "if the request asks for one or if more evidence would change the decision; hold audience, placement, "
-          "offer and spend fixed and vary one element. Be concise and plain. " + UNTRUSTED)
+          "offer and spend fixed and vary one element. Be concise and plain. Quote numbers exactly as they appear in the facts. " + UNTRUSTED)
 
 
 def _numbers(text: str) -> set[str]:
     return {n.rstrip(".").lstrip("0") or "0" for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
 
 
-def _grounded(text: str, facts_blob: str) -> bool:
+def _derived(nums: set[str]) -> set[str]:
+    """Simple derivations of fact numbers (differences, sums) rounded to 2 dp, so cushions and gaps may be quoted."""
+    vals = []
+    for n in nums:
+        try:
+            vals.append(float(n))
+        except ValueError:
+            pass
+    vals = sorted(set(vals))[:400]
+    out = set()
+    for i, a in enumerate(vals):
+        for b in vals[i + 1:]:
+            for v in (b - a, a + b):
+                out.add(f"{round(v, 2):g}")
+                out.add(f"{round(v, 1):g}")
+                out.add(f"{round(v):g}")
+    return out
+
+
+def _ungrounded(text: str, facts_blob: str) -> list[str]:
     allowed = _numbers(facts_blob)
-    extra = {n for n in _numbers(text) if n not in allowed and len(n.replace(".", "")) > 1}
-    return len(extra) <= 2
+    extra = [n for n in sorted(_numbers(text)) if n not in allowed and len(n.replace(".", "")) > 1]
+    if extra:
+        derived = _derived(allowed)
+        extra = [n for n in extra if n not in derived]
+    return extra
+
+
+def _grounded(text: str, facts_blob: str) -> bool:
+    return len(_ungrounded(text, facts_blob)) <= 2
 
 
 def _template(facts: dict) -> dict:
@@ -107,9 +133,10 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
     if llm is None:
         return _template(facts)
     blob = json.dumps(facts, default=str)
-    content = (f"<request>{facts['question']}</request>\nFacts (JSON, computed by code):\n{blob[:60000]}\n\n"
-               "Write: creative_recommendations (exactly one per proposed test design, naming the element that test varies with its "
-               "timestamp/image/copy reference and source_id; also one if the request explicitly asks for a creative edit; "
+    content = (f"<request>{facts['question']}</request>\nFacts (JSON, computed by code):\n{blob[:150000]}\n\n"
+               "Write: creative_recommendations (one per proposed test design WHEN that test varies a creative element - copy, image, "
+               "video opening, CTA, framing - naming the element with its timestamp/image/copy reference and source_id; none for "
+               "tests that vary audience, placement or budget; also one if the request explicitly asks for a creative edit; "
                "otherwise [] - never list generic suggestions), "
                f"analyzed (one per completed comparison id: {[c['comparison_id'] for c in facts['completed_comparisons']]}), "
                f"proposed (exactly {len(facts['proposed_tests'])} test design(s)), evidence_notes, rationale.")
@@ -120,8 +147,9 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
         fallbacks.append(f"write_plan_text: {type(e).__name__}")
         return _template(facts)
     text = out.model_dump()
-    if not _grounded(text["rationale"], blob):
-        fallbacks.append("write_plan_text: rationale quoted ungrounded numbers")
+    bad = _ungrounded(text["rationale"], blob)
+    if len(bad) > 2:
+        fallbacks.append(f"write_plan_text: rationale ungrounded numbers {bad}")
         text["rationale"] = _template(facts)["rationale"]
     valid_ids = {c["comparison_id"] for c in facts["completed_comparisons"]}
     seg_ids = {s["segment_report_id"] for s in facts["video_segments"]}
