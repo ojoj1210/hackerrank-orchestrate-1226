@@ -34,6 +34,6 @@ Each ambiguity in the data or contract, the rule the code applies and why. Rules
 
 ## Known failure modes
 
-- **Parser misreading a request family.** A constraint phrased in a way the parser did not extract (a minimum, an exclusion, a shared cap, a block booking) is not applied, so the plan can fund something it should not.
+- **Parser misreading a request family.** A constraint phrased in a way the parser did not extract (a minimum, a shared cap, a block booking, value terms, test prices) is not applied, so the plan can fund something it should not.
 - **Creative-condition judgement on media.** Whether an image or video meets an ad-limit condition rests on the model's reading of sampled frames and can be wrong.
 - **Request families unseen in the 37 samples.** The rules were checked on the samples; a new wording or limit style in the scored set may be handled by a fallback, which is recorded in the trace.

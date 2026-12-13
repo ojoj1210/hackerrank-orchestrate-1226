@@ -12,8 +12,10 @@ request row
                outcome/secondary reports, ad limits, A/B tests, video segments.
                Every call is traced with the record IDs it returned.
   L1 perception (LLM, strict JSON, cached)
-               parse_request: question -> RequestSpec (min outcomes, exclusions, shared caps,
-                              block booking, proposed tests, creative requirement)
+               parse_request: question -> RequestSpec (min outcomes, shared caps, block booking,
+                              value terms, proposed tests); excluded markets and creative
+                              requirement are extracted as writer context only (eligibility
+                              and ad-limit conditions come from the data)
                interpret_limits: ad-limit text -> status (current/future/superseded), block terms
                check_creative_conditions + media notes (VLM on images/video frames)
   L2 engine    metrics (pool deliveries, primary + secondary, exact-fraction limit check)
@@ -82,7 +84,7 @@ python -m pytest code/tests -q            # offline tests
 ## Comparisons
 
 - **Completed A/B tests.** For each visible comparison touching the case's deliveries, the engine pools the deliveries of each arm (from `ab_tests`) and computes both the primary and the secondary metric per arm, with the same status rules as rollout metrics. A creative element is credited only when the test's design isolates it (changed element given, everything else held fixed); the writer is told this and the finding cites both arms.
-- **Proposed tests.** The parser extracts arms, per-arm cost, one-time fees, start, delivery and reporting days and the result-by date. The engine prices both arms plus fees against the budget left after the rollout (`unallocated_budget_usd`) and sets `fits_budget` and `fits_deadline` (start + delivery + reporting days against the deadline). Test cost never changes `unallocated_budget_usd`.
+- **Proposed tests.** The parser extracts arms, per-arm cost, one-time fees, start, delivery and reporting days and the result-by date; prices missing from the request come from the signed test terms in the ad limits. Code keeps a result-by or start date only if the request writes that date, and reporting or delivery days only from a sentence about the test (never the outcome definition window); dollar terms read from limit reasons must appear in the reason. The engine prices both arms plus fees against the budget left after the rollout (`unallocated_budget_usd`) and sets `fits_budget`; `fits_deadline` (start + delivery + reporting days against the result-by date) appears only when the request gives a deadline for the test result. Test cost never changes `unallocated_budget_usd`.
 
 ## How the evaluator reviews decisions
 

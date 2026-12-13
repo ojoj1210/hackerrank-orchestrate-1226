@@ -113,8 +113,6 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
             apply_value_basis(p, _pair_value_basis(req, p.ad_id, p.scope_id, limits, terms, spec))
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
-                              excluded_ads=set(spec.get("excluded_ad_ids") or []),
-                              excluded_scopes=set(spec.get("excluded_scope_ids") or []),
                               ungoverned=ungoverned_pairs(visible_limits, req["as_of"], limits))
     creative_checks = perception.check_creative_conditions(llm, tb, limits, pairs, fallbacks)
     for (ad, sid), chk in creative_checks.items():

@@ -10,8 +10,6 @@ from .metrics import PairMetric, num
 class Constraints:
     """Request-specific limits found by the request parser (L1)."""
     min_outcomes: int | None = None
-    excluded_ads: set[str] = field(default_factory=set)
-    excluded_scopes: set[str] = field(default_factory=set)
     creative_blocked: dict[tuple[str, str], str] = field(default_factory=dict)  # (ad, scope) -> reason
     ungoverned: set[tuple[str, str]] = field(default_factory=set)  # (scope, ad) with effective limits, none governing
 
@@ -73,10 +71,6 @@ def fundability(p: PairMetric, limit: dict | None, c: Constraints) -> list[str]:
         reasons.append(f"ad limit {limit['limit_id']} allows $0")
     if c.min_outcomes and (p.outcomes or 0) < c.min_outcomes:
         reasons.append(f"{p.outcomes} outcomes below the required {c.min_outcomes}")
-    if p.ad_id in c.excluded_ads:
-        reasons.append("ad excluded by the request")
-    if p.scope_id in c.excluded_scopes:
-        reasons.append("scope excluded by the request")
     if (p.ad_id, p.scope_id) in c.creative_blocked:
         reasons.append(c.creative_blocked[(p.ad_id, p.scope_id)])
     return reasons
