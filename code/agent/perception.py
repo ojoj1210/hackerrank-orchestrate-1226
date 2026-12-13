@@ -348,6 +348,27 @@ def _fallback_terms(limits: list[dict], as_of: str) -> dict:
     return out
 
 
+_NO_FEE_RE = re.compile(r"\b(?:no|without)\b[^.;]*\b(?:fees?|charges?)\b|\b(?:fees?|charges?)\b[^.;]*\b(?:waived|none)\b", re.I)
+
+
+def validate_limit_numbers(t: dict, reason: str) -> dict:
+    """Keep numbers read from a limit reason only if the reason literally states them.
+
+    Dollar fields must match a $ figure in the reason ($0 fee also when it says 'no setup fee' or
+    'no setup charge'); anything else is cleared in place. Result days are often a sum of several
+    stated periods, so they are left to the model and reported in the trace.
+    """
+    stated = {_n(v) for v in re.findall(r"\$(\d+(?:\.\d+)?)", reason.replace(",", ""))}
+    for k in ("contribution_per_outcome_usd", "test_cost_per_arm_usd", "test_one_time_fee_usd"):
+        v = t.get(k)
+        if v is None or _n(v) in stated:
+            continue
+        if k == "test_one_time_fee_usd" and float(v) == 0 and _NO_FEE_RE.search(reason):
+            continue
+        t[k] = None
+    return t
+
+
 def interpret_limits(llm, req: dict, limits: list[dict], fallbacks: list) -> dict:
     """Read every visible ad-limit note for the case into typed booking terms."""
     if not limits:
@@ -374,6 +395,7 @@ def interpret_limits(llm, req: dict, limits: list[dict], fallbacks: list) -> dic
     for lid, t in got.items():
         # Hard date rule stays in code: a limit not yet in effect never governs today.
         lim = next(l for l in limits if l["limit_id"] == lid)
+        validate_limit_numbers(t, lim.get("reason") or "")
         if (lim.get("effective_on") or "") > req["as_of"]:
             t["status"] = "future"
     return {**base, **got}

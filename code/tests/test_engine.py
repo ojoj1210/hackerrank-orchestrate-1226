@@ -268,3 +268,13 @@ def test_guard_checks_governing_ad_limit(ds, reqs):
     assert g[f"ad_limit:ad_1@{sid}"] is False
     g = {x["name"]: x["passed"] for x in check_row(row, req, ds, {("ad_1", sid)}, {("ad_1", sid): 5})}
     assert g[f"ad_limit:ad_1@{sid}"] is True
+
+
+def test_limit_numbers_must_be_stated_in_reason():
+    from agent.perception import validate_limit_numbers
+    reason = "Signed. Contribution is $18 per outcome. Media is $23 per arm with no setup charge."
+    t = validate_limit_numbers({"contribution_per_outcome_usd": 18.0, "test_cost_per_arm_usd": 25.0,
+                                "test_one_time_fee_usd": 0.0}, reason)
+    assert t == {"contribution_per_outcome_usd": 18.0, "test_cost_per_arm_usd": None, "test_one_time_fee_usd": 0.0}
+    t = validate_limit_numbers({"test_one_time_fee_usd": 0.0}, "Media is $23 per arm.")
+    assert t["test_one_time_fee_usd"] is None
