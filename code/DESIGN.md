@@ -31,6 +31,7 @@ Each ambiguity in the data or contract, the rule the code applies and why. Rules
 
 - **Single tool-using agent loop.** Natural fit for the brief, but results vary between runs and cost is 5 to 10 times higher (about 10 turns per case over 500 cases). Arithmetic would still need calculator tools.
 - **One-shot planner with a verifier.** Cheap in calls, but on scope-heavy cases the evidence pack is large and the model hallucinated numbers and IDs, so the verifier would overwrite most of the plan anyway.
+- **A/B isolation from the ad catalog alone** (tried on the final day, patch in `docs/rejected/ab-catalog-check.patch`). Code compared each arm's ad copy, CTA, media file, scope and date and called a test isolated when exactly one differed. It missed served video trims: in several tests both arms share an ad record but the playback windows differ (5.4s vs 11.6s), so CTA-only credit was wrong. The judge agreed: PASS on the 96 affected cases fell from 45 to 36, so the writer keeps reading the recorded description, which says the presentation changed.
 - **Pure rules.** Cannot read ad-limit conditions, creative requirements, shared caps or other free-text constraints, and cannot describe creatives. The task also asks for a model-driven solution.
 
 ## Known failure modes
