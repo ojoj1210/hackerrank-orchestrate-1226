@@ -76,3 +76,82 @@ def test_test_feasibility():
     assert f["estimated_cost_usd"] == 50 and f["fits_budget"] is True
     f = feasibility({"cost_per_arm_usd": 25, "n_arms": 2}, 30, "2026-11-22")
     assert f["fits_budget"] is False and f["shortfall_usd"] == 20
+
+
+@pytest.fixture(scope="module")
+def scored():
+    return {r["case_id"]: r for r in load_requests(ROOT / "dataset/marketing_requests.csv")}
+
+
+def _stated_terms_case(scored):
+    """A scored request whose text states signed per-ad contribution terms (found by pattern, not by id)."""
+    import re
+    for r in scored.values():
+        if (r["objective"] == "net_value" and not r["outcome_value_usd"]
+                and re.search(r"effective on \d{4}-\d{2}-\d{2} are \$\d+ per qualifying unit for ad_\d+", r["question"])):
+            return r
+    pytest.skip("no request with stated value terms")
+
+
+def test_stated_value_terms_effective_compute_net(ds, scored):
+    import re
+    req = _stated_terms_case(scored)
+    row, trace = run_case(ds, req)
+    terms = {a: float(v) for v, a in re.findall(r"\$(\d+)(?: per qualifying unit)? for (ad_\d+)", req["question"])}
+    for p in trace["pairs"]:
+        assert p["primary"]["status"] == "confirmed"
+        assert p["primary"]["value"] == round(p["outcomes"] * terms[p["ad_id"]] - p["spend"], 2)
+    assert row["allocations_json"], "an effective signed value makes the pairs fundable"
+
+
+@pytest.mark.parametrize("edit", ["future", "unsigned"])
+def test_stated_value_terms_not_usable_are_not_confirmed(ds, scored, edit):
+    import re
+    req = dict(_stated_terms_case(scored))
+    if edit == "future":
+        req["question"] = re.sub(r"effective on \d{4}-\d{2}-\d{2}", "effective on 2099-01-01", req["question"])
+    else:
+        req["question"] = req["question"].replace("The signed contribution terms", "The proposed contribution terms")
+    row, trace = run_case(ds, req)
+    assert all(p["primary"]["status"] == "unavailable" and p["primary"]["value"] is None for p in trace["pairs"])
+    assert row["allocations_json"] == [] and row["unallocated_budget_usd"] == float(req["budget_usd"])
+
+
+def _peer_reference_case(ds, scored):
+    import re
+    for r in scored.values():
+        m = re.search(r"Use (delivery_\d+) as the reference", r["question"])
+        if m:
+            d = ds.ids[m.group(1)]
+            if d["scope_id"] not in {s["scope_id"] for s in ds.scopes_by_case[r["case_id"]]}:
+                return r, m.group(1)
+    pytest.skip("no peer reference request")
+
+
+def test_reference_outside_scopes_opened_cited_allocation_unchanged(ds, scored):
+    req, did = _peer_reference_case(ds, scored)
+    row, trace = run_case(ds, req)
+    assert any(did in c["returned_ids"] for c in trace["tool_calls"] if c["tool"] == "get_delivery")
+    ref = next(r for r in row["evidence_refs_json"] if r["source_id"] == did)
+    assert "not used as a benchmark" in ref["detail"]
+    v = trace["reference_deliveries"][0]
+    assert v["usable"] is False and not v["pooled"]
+    stripped = dict(req, question=req["question"].replace(did, "the reference"))
+    row2, _ = run_case(ds, stripped)
+    assert row2["allocations_json"] == row["allocations_json"]
+    assert row2["unallocated_budget_usd"] == row["unallocated_budget_usd"]
+
+
+def test_reference_verdict_needs_qualifying_event():
+    from agent.references import reference_verdict
+    req = {"case_id": "c", "campaign_id": "k", "as_of": "2026-05-01", "success_event": "sale"}
+    elig = [{"scope_id": "s2", "region": "R", "audience": "A"}]
+    d = {"delivery_id": "d1", "scope_id": "s1", "ad_id": "a1", "delivery_date": "2026-04-01", "spend_usd": 10}
+    scope = {"scope_id": "s1", "case_id": "c", "eligible": 0, "region": "R", "audience": "A"}
+    ad = {"campaign_id": "k", "ad_source": "campaign"}
+    funnel = [{"report_id": "outcome-report_1", "event": "click", "stage": "funnel", "count": 5, "reported_on": "2026-04-02"}]
+    assert reference_verdict(req, d, scope, ad, elig, funnel, [])["usable"] is False
+    sale = funnel + [{"report_id": "outcome-report_2", "event": "sale", "stage": "outcome", "count": 3, "reported_on": "2026-04-03"}]
+    v = reference_verdict(req, d, scope, ad, elig, sale, [])
+    assert v["usable"] is True and v["qualifying_outcomes"] == 3
+    assert reference_verdict(req, dict(d, delivery_date="2026-06-01"), scope, ad, elig, sale, [])["usable"] is False

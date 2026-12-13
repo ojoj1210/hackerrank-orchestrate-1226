@@ -77,8 +77,13 @@ def _pool(facts: dict) -> list[float]:
     """Decision numbers a rationale may combine: per-pair metrics, budget, allocations, unallocated."""
     vals: list = [facts.get("unallocated_usd"), facts.get("request", {}).get("budget_usd")]
     for p in facts.get("pairs", []):
-        vals += [p.get("spend"), p.get("outcomes"), (p.get("primary") or {}).get("value"),
-                 (p.get("secondary") or {}).get("value"), (p.get("secondary") or {}).get("limit")]
+        vb = p.get("value_basis") or {}
+        vals += [p.get("spend", p.get("spend_usd")), p.get("outcomes", p.get("qualifying_outcomes")),
+                 (p.get("primary") or {}).get("value"), (p.get("secondary") or {}).get("value"),
+                 (p.get("secondary") or {}).get("limit"), vb.get("value_per_outcome_usd"),
+                 vb.get("incentive_per_outcome_usd")]
+    for r in facts.get("reference_deliveries", []):
+        vals += [r.get("spend_usd"), r.get("qualifying_outcomes")]
     vals += [a.get("allocation_usd") for a in facts.get("allocations", [])]
     out = set()
     for v in vals:
@@ -128,6 +133,9 @@ def _template(facts: dict) -> dict:
     elif blocked:
         parts.append(f"{len(blocked)} other pairs are excluded for pending, failing or capped results.")
     parts.append(f"${facts['unallocated_usd']} stays unallocated until more evidence settles.")
+    for r in facts.get("reference_deliveries", []):
+        parts.append(f"Named reference {r['delivery_id']} is {'used as a benchmark' if r['usable'] else 'not used as a benchmark'}: "
+                     f"{'; '.join(r['reasons'])}.")
     analyzed = {}
     for c in facts["completed_comparisons"]:
         a0 = c["arms"][0] if c["arms"] else {}
@@ -156,7 +164,12 @@ def write_plan_text(llm, facts: dict, fallbacks: list) -> dict:
                "tests that vary audience, placement or budget; also one if the request explicitly asks for a creative edit; "
                "otherwise [] - never list generic suggestions), "
                f"analyzed (one per completed comparison id: {[c['comparison_id'] for c in facts['completed_comparisons']]}), "
-               f"proposed (exactly {len(facts['proposed_tests'])} test design(s)), evidence_notes, rationale.")
+               f"proposed (exactly {len(facts['proposed_tests'])} test design(s)), evidence_notes, rationale."
+               + (" The rationale must say, for each entry in reference_deliveries, whether code accepted it as a "
+                  "benchmark (usable) and the reasons given; a reference never changes the allocation."
+                  if facts.get("reference_deliveries") else "")
+               + (" For net value, state the per-outcome value used (value_basis) or why it is unavailable."
+                  if facts["request"].get("objective") == "net_value" else ""))
     try:
         out: PlanText = llm.parse("write_plan_text", facts["request"]["case_id"], SYSTEM, content, PlanText,
                                   max_tokens=8000)

@@ -152,6 +152,13 @@ class Toolbox:
         self.trace.log("get_ad_limits", {"scope_ids": scope_ids}, [r["limit_id"] for r in rows])
         return rows
 
+    def scope(self, scope_id: str) -> dict:
+        """Fetch one scope row by ID (it may belong to another case or to none)."""
+        r = self.ds.ids.get(scope_id)
+        r = r if r and "audience" in r else None
+        self.trace.log("get_scope", {"scope_id": scope_id}, [scope_id] if r else [])
+        return r or {}
+
     def ad(self, ad_id: str) -> dict:
         self.trace.log("get_ad", {"ad_id": ad_id}, [ad_id])
         return self.ds.ads.get(ad_id, {})

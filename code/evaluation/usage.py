@@ -19,10 +19,33 @@ def read_calls(path):
     return calls
 
 
+MEDIA_LABEL = "one-time media pass"
+
+
+def _is_case_call(c) -> bool:
+    """Media descriptions are logged under their media path, not a case id."""
+    cid = c.get("case_id")
+    return c.get("purpose") != "describe_media" and (cid is None or str(cid).startswith("case_"))
+
+
+def scope_calls(calls, case_ids):
+    """Keep calls for the evaluated requests plus non-case calls (media descriptions keyed by path).
+
+    Returns (kept, dropped_count). Calls logged for other case ids, e.g. sample runs appended
+    after a scored run, are dropped so they do not inflate the scored usage.
+    """
+    if case_ids is None:
+        return calls, 0
+    ids = set(case_ids)
+    kept = [c for c in calls if not _is_case_call(c) or c.get("case_id") is None or c.get("case_id") in ids]
+    return kept, len(calls) - len(kept)
+
+
 def _table(calls):
     agg = defaultdict(lambda: dict(calls=0, cached=0, inp=0, out=0, cr=0, cost=0.0))
     for c in calls:
-        a = agg[c.get("model", "unknown")]
+        model = c.get("model", "unknown")
+        a = agg[model if _is_case_call(c) else f"{model} ({MEDIA_LABEL})"]
         a["calls"] += 1
         a["cached"] += 1 if c.get("cached") else 0
         a["inp"] += c.get("input_tokens") or 0
@@ -42,7 +65,7 @@ def _table(calls):
     return lines, tot
 
 
-def build_usage_report(calls_path, judge_calls_path, n_requests, calls_label=None):
+def build_usage_report(calls_path, judge_calls_path, n_requests, calls_label=None, case_ids=None):
     L = ["# Token usage and cost report", "",
          f"Requests in run: {n_requests}", ""]
     calls = read_calls(calls_path)
@@ -52,7 +75,11 @@ def build_usage_report(calls_path, judge_calls_path, n_requests, calls_label=Non
     elif not calls:
         L += ["", "Call log is empty; no model calls were recorded."]
     else:
+        calls, dropped = scope_calls(calls, case_ids)
         table, tot = _table(calls)
+        if dropped:
+            L += ["", f"Counted only calls for the {n_requests} evaluated requests plus the {MEDIA_LABEL}; "
+                      f"{dropped} logged calls for other case ids (e.g. sample runs) are excluded."]
         total_tokens = tot["inp"] + tot["out"] + tot["cr"]
         L += ["", *table, "",
               f"- Total model calls: {tot['calls']} ({tot['cached']} served from cache)",

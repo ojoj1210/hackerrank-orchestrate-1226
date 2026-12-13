@@ -41,6 +41,14 @@ class SharedCap(BaseModel):
     effective_on: Optional[str] = Field(default=None, description="ISO date the cap was published/effective")
 
 
+class ValueTerm(BaseModel):
+    ad_id: str = Field(description="Ad the per-outcome value applies to (ad_...)")
+    value_per_outcome_usd: float = Field(description="Value or contribution per qualifying outcome in USD, as stated")
+    incentive_per_outcome_usd: Optional[float] = Field(default=None, description="Per-outcome incentive/offer credit to subtract, only if stated separately for this ad")
+    effective_on: Optional[str] = Field(default=None, description="ISO date the terms are published/effective, if stated")
+    signed: bool = Field(description="True if the terms are signed/approved/final; False if proposed, draft, unsigned or pending approval")
+
+
 class RequestSpec(BaseModel):
     asks: list[str] = Field(description="Each distinct thing the request asks for, as short imperative phrases")
     markets_named: list[str] = Field(description="Cities, regions or markets named in the request")
@@ -57,6 +65,52 @@ class RequestSpec(BaseModel):
     shared_caps: list[SharedCap] = Field(default_factory=list, description="Caps the request says cover several ads together, each with its date")
     reference_ids: list[str] = Field(default_factory=list, description="Record IDs the request names explicitly (delivery_..., ad_..., ab-test_...)")
     draft_test_question: Optional[str] = Field(default=None, description="The draft creative question quoted in the request, if any")
+    value_terms: list[ValueTerm] = Field(default_factory=list, description="Per-ad value or contribution per qualifying outcome that the request text states (e.g. '$22 per qualifying unit for ad_50')")
+
+
+UNSIGNED_RE = re.compile(r"\b(?:proposed|draft|unsigned|not (?:yet )?signed|pending approval|not approved|provisional)\b", re.I)
+
+
+def _regex_value_terms(q: str) -> list[dict]:
+    """'... terms published and effective on 2026-12-15 are $22 per qualifying unit for ad_50 and $25 for ad_51.'"""
+    out = []
+    for sent in re.split(r"(?<=[.;])\s+", q):
+        hits = re.findall(r"\$(\d+(?:\.\d+)?)(?: per qualifying \w+)? for (ad_\d+)", sent)
+        if not hits or not re.search(r"per qualifying|contribution|value", sent, re.I):
+            continue
+        d = re.search(r"effective (?:on|from) (\d{4}-\d{2}-\d{2})", sent, re.I)
+        signed = bool(re.search(r"\b(?:signed|approved|final)\b", sent, re.I)) and not UNSIGNED_RE.search(sent)
+        out += [ValueTerm(ad_id=a, value_per_outcome_usd=float(v), effective_on=d.group(1) if d else None,
+                          signed=signed).model_dump() for v, a in hits]
+    return out
+
+
+def validate_value_terms(terms: list[dict], q: str) -> list[dict]:
+    """Keep model-extracted terms only if their dollar figures and ad ids literally appear in the request.
+
+    Signed status is re-checked in code: any unsigned/draft wording next to the figure wins.
+    """
+    stated = {_n(v) for v in re.findall(r"\$(\d+(?:\.\d+)?)", q)}
+    regex = {t["ad_id"]: t for t in _regex_value_terms(q)}
+    out = []
+    for t in terms or []:
+        if not re.search(rf"\b{re.escape(str(t.get('ad_id')))}\b", q) or _n(t.get("value_per_outcome_usd")) not in stated:
+            continue
+        if t.get("incentive_per_outcome_usd") is not None and _n(t["incentive_per_outcome_usd"]) not in stated:
+            t = {**t, "incentive_per_outcome_usd": None}
+        r = regex.get(t["ad_id"])
+        if r is not None:
+            t = {**t, "signed": bool(t.get("signed")) and r["signed"],
+                 "effective_on": r["effective_on"] or t.get("effective_on")}
+        out.append(t)
+    return out or list(regex.values())
+
+
+def _n(x) -> str:
+    try:
+        return f"{float(x):.2f}"
+    except (TypeError, ValueError):
+        return ""
 
 
 def _fallback_spec(req: dict) -> dict:
@@ -75,6 +129,7 @@ def _fallback_spec(req: dict) -> dict:
     spec["reference_ids"] = re.findall(r"\b(?:delivery|ab-test|ad)_\d+\b", q)
     m = re.search(r"draft creative question is [‘'\"](.+?)[’'\"]", q)
     spec["draft_test_question"] = m.group(1) if m else None
+    spec["value_terms"] = _regex_value_terms(q)
     m = re.search(r"at least (\d+) confirmed outcomes", q, re.I)
     if m:
         spec["min_outcomes"] = int(m.group(1))
@@ -99,7 +154,9 @@ def parse_request(llm, req: dict, brief: str, fallbacks: list) -> dict:
         spec = llm.parse("parse_request", req["case_id"],
                          "You extract structured requirements from a marketing budget request. " + UNTRUSTED,
                          content, RequestSpec, max_tokens=4000)
-        return spec.model_dump()
+        out = spec.model_dump()
+        out["value_terms"] = validate_value_terms(out.get("value_terms") or [], req["question"])
+        return out
     except Exception as e:  # noqa: BLE001 - any model failure falls back to deterministic parsing
         fallbacks.append(f"parse_request: {errdetail(e)}")
         return _fallback_spec(req)

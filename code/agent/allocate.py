@@ -120,12 +120,11 @@ def allocate_block(pairs: list[PairMetric], eligible_scopes: list[dict], limits:
     """Book at most one whole block: project whole outcomes at the block price, pick the best.
 
     projected = floor(block_price / historical_spend * historical_outcomes); for net value,
-    projected * (contribution - incentive) - block_price must be positive.
+    projected * (value - incentive) - block_price must be positive, with the per-outcome value
+    resolved per pair (metrics.resolve_value): ad-limit contribution, then signed request terms.
     """
     import math
     objective = req["objective"]
-    incentive = float(req.get("incentive_cost_usd") or 0)
-    value = float(req.get("outcome_value_usd") or 0)
     caps = {s["scope_id"]: s.get("max_spend_usd") for s in eligible_scopes}
     reasons, options = {}, []
     for p in pairs:
@@ -141,21 +140,25 @@ def allocate_block(pairs: list[PairMetric], eligible_scopes: list[dict], limits:
         proj = None
         if price is not None and p.outcomes is not None and p.spend:
             proj = math.floor(price / p.spend * p.outcomes + 1e-9)
-            t = terms.get(lim["limit_id"], {}) if lim else {}
-            contrib = t.get("contribution_per_outcome_usd")
-            per = (contrib if contrib is not None else value) - incentive
-            net = proj * per - price
+            basis = p.value_basis or {}
+            contrib = basis.get("value_per_outcome_usd")
+            net = None
+            if objective == "net_value":
+                if basis.get("usable") and contrib is not None:
+                    net = proj * (contrib - basis.get("incentive_per_outcome_usd", 0.0)) - price
+                    if net <= 0:
+                        r = r + [f"projected net value ${num(net)} not positive"]
+                else:
+                    r = r + [basis.get("reason") or "no usable per-outcome value"]
             options.append({"pair": p, "price": price, "projected_outcomes": proj,
-                            "projected_net_value": num(net) if objective == "net_value" else None,
-                            "contribution_per_outcome_usd": contrib, "limit_id": lim["limit_id"]})
-            if objective == "net_value" and net <= 0:
-                r = r + [f"projected net value ${num(net)} not positive"]
+                            "projected_net_value": num(net), "contribution_per_outcome_usd": contrib,
+                            "limit_id": lim["limit_id"]})
             if proj <= 0:
                 r = r + ["projects zero outcomes"]
         reasons[(p.ad_id, p.scope_id)] = r
     ok = [o for o in options if not reasons[(o["pair"].ad_id, o["pair"].scope_id)]]
     if objective == "net_value":
-        ok.sort(key=lambda o: -o["projected_net_value"])
+        ok.sort(key=lambda o: -(o["projected_net_value"] or 0))
     elif objective == "max_confirmed_outcomes":
         ok.sort(key=lambda o: (-o["projected_outcomes"], o["price"]))
     else:

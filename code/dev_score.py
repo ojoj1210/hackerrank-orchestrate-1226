@@ -1,12 +1,12 @@
 """Developer loop: compare a predicted CSV with the worked sample plans (allocations focus).
 
-Usage: python code/dev_score.py [pred.csv]. The full evaluator lives in code/evaluation/.
+Usage: python code/dev_score.py [--pred pred.csv] (default code/runs/sample_output.csv). The full evaluator lives in code/evaluation/.
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +18,11 @@ def load(p):
 
 
 def main():
-    pred = load(sys.argv[1] if len(sys.argv) > 1 else ROOT / "code/runs/sample_output.csv")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("pred_pos", nargs="?", default=None, help="predicted CSV (positional form)")
+    ap.add_argument("--pred", default=None, help="predicted CSV")
+    a = ap.parse_args()
+    pred = load(a.pred or a.pred_pos or ROOT / "code/runs/sample_output.csv")
     gold = load(ROOT / "dataset/sample_output.csv")
     n = ok_alloc = ok_un = sec_ok = sec_n = 0
     for cid, g in gold.items():

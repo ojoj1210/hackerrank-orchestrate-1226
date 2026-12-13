@@ -39,6 +39,7 @@ request row
 | `agent/metrics.py` | L2: controlling report, pooling, primary and secondary metrics, limit comparison |
 | `agent/allocate.py` | L2: ad-limit selection, shared caps, fundability, greedy and one-block allocation |
 | `agent/experiments.py` | L2: completed A/B arm metrics, proposed-test cost and timing |
+| `agent/references.py` | L2: opens delivery IDs the request names and decides in code whether each is a usable benchmark |
 | `agent/writer.py` | L3: creative recommendations, comparison text and rationale, number-grounding check |
 | `agent/guards.py` | L4: per-row checks |
 | `agent/pipeline.py` | Wires L0 to L4 for one case and builds the trace |

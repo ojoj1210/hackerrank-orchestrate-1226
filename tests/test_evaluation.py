@@ -124,3 +124,17 @@ def test_usage_report_totals(tmp_path):
                              "cost_usd": 1.0, "cached": False}) + "\n", encoding="utf-8")
     txt = usage.build_usage_report(p, tmp_path / "x", 2)
     assert "| Anthropic | m | 1 |" in txt and "Average tokens per request: 75" in txt
+
+
+def test_usage_report_scoped_to_requests(tmp_path):
+    p = tmp_path / "c.jsonl"
+    rows = [{"case_id": "case_1", "model": "m", "input_tokens": 100, "output_tokens": 0, "cost_usd": 1.0},
+            {"case_id": "case_2", "model": "m", "input_tokens": 100, "output_tokens": 0, "cost_usd": 1.0},
+            {"case_id": "case_99", "model": "m", "input_tokens": 999, "output_tokens": 0, "cost_usd": 9.0},
+            {"case_id": "media/x/a.mp4", "model": "m", "input_tokens": 10, "output_tokens": 0, "cost_usd": 0.5}]
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    txt = usage.build_usage_report(p, tmp_path / "x", 2, case_ids=["case_1", "case_2"])
+    assert "| Anthropic | m | 2 |" in txt
+    assert "| Anthropic | m (one-time media pass) | 1 |" in txt
+    assert "Total model calls: 3" in txt and "1 logged calls for other case ids" in txt
+    assert "Total estimated cost: $2.5000" in txt

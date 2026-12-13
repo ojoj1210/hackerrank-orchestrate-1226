@@ -45,7 +45,8 @@ def main(argv=None):
     meta = {"output": a.output, "requests": a.requests, "traces": a.traces, "samples": a.samples, "note": a.note}
     (out / "evaluation.md").write_text(report.build_report(res, meta), encoding="utf-8", newline="\n")
     (out / "usage_report.md").write_text(
-        usage.build_usage_report(_p(a.calls), _p(a.judge_calls), len(res["requests"]), a.calls), encoding="utf-8", newline="\n")
+        usage.build_usage_report(_p(a.calls), _p(a.judge_calls), len(res["requests"]), a.calls,
+                                 case_ids=[r["case_id"] for r in res["requests"]]), encoding="utf-8", newline="\n")
 
     from collections import Counter
     c = Counter(v["verdict"] for v in res["cases"].values())

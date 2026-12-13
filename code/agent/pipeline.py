@@ -5,18 +5,19 @@ from .allocate import Constraints, allocate, allocate_block, current_shared_caps
 from .data import Dataset, Toolbox, Trace
 from .experiments import analyze_ab, test_feasibility
 from .guards import check_row
-from .metrics import compute_pairs, num
-from . import perception, writer
+from .metrics import apply_value_basis, compute_pairs, num, resolve_value
+from . import perception, references, writer
 
 
-def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, scopes_used, details) -> list[dict]:
+def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, scopes_used, details,
+              reference_verdicts=()) -> list[dict]:
     refs: list[dict] = []
     seen = set()
 
-    def add(sid, detail):
+    def add(sid, detail, force=False):
         if sid and sid not in seen:
             seen.add(sid)
-            refs.append({"source_id": sid, "detail": details.get(sid) or detail})
+            refs.append({"source_id": sid, "detail": detail if force else (details.get(sid) or detail)})
 
     add(req["case_id"], f"Budget ${num(float(req['budget_usd']))}, objective {req['objective']}, "
                         f"{req['secondary_metric']} {req['secondary_operator']} {req['secondary_limit_pct']}%")
@@ -40,6 +41,12 @@ def _evidence(req, pairs, alloc, limits_used, ab, segments_cited, ads_cited, sco
         add(sid, "Video segment engagement cited")
     for aid in ads_cited:
         add(aid, "Creative copy inspected")
+    for v in reference_verdicts:
+        if not v.get("delivery_date") or v["delivery_date"] > req["as_of"]:
+            continue
+        add(v["delivery_id"], references.detail(v), force=True)
+        for rid in v["report_ids"]:
+            add(rid, f"Report for named reference {v['delivery_id']} ({'used' if v['usable'] else 'context only'})")
     pmap = {(p.ad_id, p.scope_id): p for p in pairs}
     for a in alloc:
         p = pmap.get((a["ad_variant_id"], a["scope"]["scope_id"]))
@@ -74,10 +81,17 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     spec = perception.parse_request(llm, req, brief, fallbacks)
     pairs, rec = compute_pairs(tb)
     eligible = rec["eligible"]
+    ref_verdicts = references.open_references(tb, req, spec, eligible,
+                                              {d["delivery_id"] for d in rec["deliveries"]})
     elig_ids = [s["scope_id"] for s in eligible]
     visible_limits = tb.ad_limits(elig_ids)
     terms = perception.interpret_limits(llm, req, visible_limits, fallbacks)
     limits = latest_limits(visible_limits, req["as_of"], terms)
+    if req["objective"] == "net_value":
+        for p in pairs:
+            lim = limits.get((p.scope_id, p.ad_id))
+            lt = {**terms.get(lim["limit_id"], {}), "limit_id": lim["limit_id"]} if lim else None
+            apply_value_basis(p, resolve_value(req, p.ad_id, lt, spec.get("value_terms") or []))
 
     constraints = Constraints(min_outcomes=spec.get("min_outcomes"),
                               excluded_ads=set(spec.get("excluded_ad_ids") or []),
@@ -126,7 +140,8 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
     facts = {
         "request": {k: req[k] for k in req if k != "question"}, "question": req["question"],
         "spec": spec, "brief": brief[:2500],
-        "pairs": [{**p.as_decision_metric(), "fundable": not reasons[(p.ad_id, p.scope_id)],
+        "pairs": [{**p.as_decision_metric(), **({"value_basis": p.value_basis} if p.value_basis else {}),
+                   "fundable": not reasons[(p.ad_id, p.scope_id)],
                    "blocked_by": reasons[(p.ad_id, p.scope_id)], "funnel": p.funnel,
                    "secondary_counts": [p.sec_num, p.sec_den]} for p in pairs],
         "scopes": [{k: s[k] for k in ("scope_id", "region", "country", "audience", "platform", "channel",
@@ -137,6 +152,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
                        "creative_check": creative_checks.get((lim["ad_id"], lim["scope_id"]))}
                       for lim in limits.values()],
         "limit_terms": terms, "shared_caps_applied": shared, "block_projections": projections,
+        **({"reference_deliveries": ref_verdicts} if ref_verdicts else {}),
         "allocations": alloc, "unallocated_usd": unallocated,
         "completed_comparisons": ab, "proposed_tests": tests,
         "ads": {a: {k: ds.ads[a].get(k) for k in ("ad_copy", "cta", "media_path", "ad_source", "brand")}
@@ -162,7 +178,7 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
 
     scopes_used = sorted({p.scope_id for p in pairs}, key=lambda s: elig_ids.index(s) if s in elig_ids else 0)
     refs = _evidence(req, pairs, alloc, limits_used, ab, text["segments_cited"], text["ads_cited"],
-                     scopes_used, text["evidence_details"])
+                     scopes_used, text["evidence_details"], ref_verdicts)
     opened = trace.opened() | {req["case_id"]}
     refs = [r for r in refs if r["source_id"] in opened]
 
@@ -196,6 +212,8 @@ def run_case(ds: Dataset, req: dict, llm=None) -> tuple[dict, dict]:
         "creative_checks": {f"{a}@{s}": v for (a, s), v in creative_checks.items()},
         "limit_terms": terms, "governing_limits": {f"{a}@{s}": l["limit_id"] for (s, a), l in limits.items()},
         "block_projections": projections, "shared_caps_applied": shared,
+        "reference_deliveries": ref_verdicts,
+        "value_basis": {f"{p.ad_id}@{p.scope_id}": p.value_basis for p in pairs if p.value_basis},
         "allocations": row["allocations_json"], "guards": guards, "llm_fallbacks": fallbacks,
     }
     return row, trace_out

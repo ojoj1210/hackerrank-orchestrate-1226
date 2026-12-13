@@ -37,6 +37,7 @@ class PairMetric:
     sec_num: int | None = None
     sec_den: int | None = None
     funnel: dict = field(default_factory=dict)
+    value_basis: dict = field(default_factory=dict)
 
     @property
     def rank_value(self) -> float | None:
@@ -93,8 +94,6 @@ def metrics_for(req: dict, ad_id: str, scope_id: str, ds: list[dict],
     as_of = req["as_of"]
     event = req["success_event"]
     objective = req["objective"]
-    value = _f(req.get("outcome_value_usd")) or 0.0
-    incentive = _f(req.get("incentive_cost_usd")) or 0.0
     sec_name = req["secondary_metric"]
     op, limit = req["secondary_operator"], float(req["secondary_limit_pct"])
 
@@ -125,8 +124,7 @@ def metrics_for(req: dict, ad_id: str, scope_id: str, ds: list[dict],
         if not outcomes_n:
             o_status = "unavailable"
     elif objective == "net_value":
-        pval = outcomes_n * (value - incentive) - spend
-        raw = pval / spend if spend else None
+        pval = None  # set by apply_value_basis once the per-outcome value is resolved
     else:
         pval = raw = outcomes_n
     primary = {"name": objective, "value": num(pval), "unit": PRIMARY_UNITS.get(objective, "USD"),
@@ -152,9 +150,68 @@ def metrics_for(req: dict, ad_id: str, scope_id: str, ds: list[dict],
     secondary_m = {"name": sec_name, "value": sval, "unit": "percent", "status": s_status,
                    "operator": op, "limit": num(limit), "meets_limit": ok}
     confirmed = s_status == "confirmed"
-    return PairMetric(ad_id, scope_id, [d["delivery_id"] for d in ds], spend, outcomes_n,
-                      primary, secondary_m, o_reports, s_reports,
-                      n_sum if confirmed else None, d_sum if confirmed else None, funnel)
+    pm = PairMetric(ad_id, scope_id, [d["delivery_id"] for d in ds], spend, outcomes_n,
+                    primary, secondary_m, o_reports, s_reports,
+                    n_sum if confirmed else None, d_sum if confirmed else None, funnel)
+    if objective == "net_value":
+        apply_value_basis(pm, resolve_value(req, ad_id))
+    return pm
+
+
+def resolve_value(req: dict, ad_id: str, limit_term: dict | None = None, stated: list[dict] | None = None) -> dict:
+    """Per-outcome value behind net value, in precedence order.
+
+    1. Contribution in the governing (signed, in-effect) ad limit.
+    2. Signed value terms stated in the request text, effective on or before as_of.
+    3. The request's outcome_value_usd field.
+    Terms stated for this ad that are unsigned or not yet effective are never used and,
+    with no higher-precedence value, leave the metric unavailable rather than invented.
+    """
+    as_of = req["as_of"]
+    incentive = _f(req.get("incentive_cost_usd")) or 0.0
+    if limit_term and limit_term.get("contribution_per_outcome_usd") is not None:
+        return {"value_per_outcome_usd": float(limit_term["contribution_per_outcome_usd"]),
+                "incentive_per_outcome_usd": incentive, "source": limit_term.get("limit_id") or "ad_limit",
+                "usable": True}
+    blocked = None
+    for t in stated or []:
+        if t.get("ad_id") != ad_id or t.get("value_per_outcome_usd") is None:
+            continue
+        eff = t.get("effective_on")
+        if not t.get("signed"):
+            blocked = f"request-stated value ${num(t['value_per_outcome_usd'])} for {ad_id} is not signed"
+        elif eff and eff > as_of:
+            blocked = (f"request-stated value ${num(t['value_per_outcome_usd'])} for {ad_id} takes effect "
+                       f"{eff}, after the {as_of} cutoff")
+        else:
+            inc = t.get("incentive_per_outcome_usd")
+            return {"value_per_outcome_usd": float(t["value_per_outcome_usd"]),
+                    "incentive_per_outcome_usd": float(inc) if inc is not None else incentive,
+                    "source": "request", "effective_on": eff, "usable": True}
+    if blocked:
+        return {"value_per_outcome_usd": None, "source": "request", "usable": False, "reason": blocked}
+    v = _f(req.get("outcome_value_usd"))
+    if v is not None:
+        return {"value_per_outcome_usd": v, "incentive_per_outcome_usd": incentive, "source": "outcome_value_usd",
+                "usable": True}
+    return {"value_per_outcome_usd": None, "source": None, "usable": False,
+            "reason": "no per-outcome value is stated for this ad"}
+
+
+def apply_value_basis(p: PairMetric, basis: dict) -> None:
+    """Net value = outcomes x (value - incentive) - spend, ranked per dollar of spend."""
+    p.value_basis = basis
+    pr = p.primary
+    if p.outcomes is None:
+        pr.update(value=None, _raw=None)
+        return
+    if not basis.get("usable"):
+        pr.update(value=None, status="unavailable", _raw=None)
+        return
+    if pr.get("status") == "unavailable" and p.outcomes is not None:
+        pr["status"] = "confirmed"
+    net = p.outcomes * (basis["value_per_outcome_usd"] - basis["incentive_per_outcome_usd"]) - p.spend
+    pr.update(value=num(net), _raw=net / p.spend if p.spend else None)
 
 
 def index_by_delivery(rows: list[dict]) -> dict[str, list[dict]]:
