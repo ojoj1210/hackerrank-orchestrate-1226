@@ -77,7 +77,9 @@ Flags: `--input sample|scored` (default `scored`), `--no-llm` (deterministic fal
 Evaluate the result:
 
 ```bash
-python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv
+python code/main.py --input sample     # agent on the 37 worked samples -> code/runs/sample_output.csv
+python code/evaluation/main.py --output output.csv --requests dataset/marketing_requests.csv \
+    --samples dataset/sample_output.csv --sample-output code/runs/sample_output.csv
 python -m pytest code/tests -q            # offline tests
 ```
 
@@ -98,10 +100,11 @@ python -m pytest code/tests -q            # offline tests
 
 ## Models, cost and nondeterminism
 
-- Agent: Claude Sonnet 5.5 (`claude-sonnet-5-5`). Judge: Claude Haiku 5.5 (`claude-haiku-5-5`). Measured cost of the final 500-case run: about $17.79 on a cold cache ($0.036 per case, including the one-time media pass); judge about $0.38 per 500 cases. See `evaluation/usage_report.md`.
+- Agent: Claude Sonnet 5.5 (`claude-sonnet-5-5`). Judge: Claude Haiku 5.5 (`claude-haiku-5-5`). Measured cost of the final 500-case run: about $18.42 on a cold cache ($0.037 per case, including the one-time media pass); judge about $0.38 per 500 cases. See `evaluation/usage_report.md`.
 - Every model response is cached on disk in `code/cache/`, keyed by model, prompt and media hash. Reruns replay the cache, so they are free and reproducible. A fresh clone without `code/cache/` makes live API calls (needs ANTHROPIC_API_KEY and spends about $18 for the scored set). Model output can vary on a cold cache; every scored number is deterministic and does not depend on it.
 - When a model call fails or text fails validation, the pipeline uses a deterministic fallback and records it, with a short key-free error detail, in the case trace and the call log.
 - Measured full-run numbers (calls, tokens, cost, verdict counts) are in `evaluation/usage_report.md` and `evaluation/evaluation.md`.
+- Measured accuracy on the 37 worked samples (`evaluation/evaluation.md`, Sample scoring): allocations, unallocated budget, metric values, statuses and `meets_limit` 100%; creative ad set 100%; comparison IDs 100%; evidence precision 99.2%, recall 93.0%. With 37 samples, differences under two rows (about 5%) are noise.
 
 ## Outputs
 
