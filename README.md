@@ -192,15 +192,18 @@ cached creative notes, precomputed metrics table)
 ├── code/                      # our agent (main.py) and evaluator (evaluation/)
 ├── dataset/                   # read-only kickoff inputs
 └── .claude/
-    ├── rules/                 # git-safety, skill-security, challenge-rules
+    ├── rules/                 # git-safety, skill-security, challenge-rules, planning, parallel-work, usage-alert
     ├── commands/              # /interview-me, /fix-this
     ├── skills/                # project-scoped skills (find-skills, llm-evaluation, ab-testing, ads)
-    └── scripts/vet-skill.sh   # security gate for installing new skills
+    └── scripts/               # vet-skill.sh (skill security gate), usage_statusline.py + usage_alert_hook.py (90% usage reminder)
 ```
 
 ## Working conventions
 
 - Rules in `.claude/rules/` apply to all code Claude writes or runs. Highlights: no `git pull`, no force pushes, `dataset/` stays untouched, `output.csv` is never hand-edited, and every skill is vetted before install.
+- **Planning** (`planning.md`): before writing any plan, run `superpowers:brainstorming` and validate the design with the user.
+- **Parallel work** (`parallel-work.md`): independent tasks each get their own git worktree (`superpowers:using-git-worktrees`) and subagent (`superpowers:subagent-driven-development`). Opus orchestrates; subagents run on Sonnet, and on Opus only for exceptionally hard tasks.
+- **Usage alert** (`usage-alert.md`): Claude reminds you when plan usage reaches 90% in any window, using data from the status line and hook in setup step 8.
 - Commands can be added to the end of any prompt:
   - `/interview-me`: Claude interviews you with a few rounds of questions to confirm details before acting.
   - `/fix-this`: Claude reproduces the issue, finds the root cause, fixes it and verifies the fix.
@@ -225,8 +228,9 @@ Not installed:
 
 1. **Clone and open at the repo root**
    ```bash
-   git clone https://github.com/interviewstreet/hackerrank-orchestrate-december26.git
-   cd hackerrank-orchestrate-december26
+   git clone https://github.com/ojoj1210/hackerrank-orchestrate-1226.git
+   cd hackerrank-orchestrate-1226
+   git remote add upstream https://github.com/interviewstreet/hackerrank-orchestrate-december26.git   # challenge source
    ```
 2. **Prerequisites**: Python 3.12+, Node.js 18+ (for the skills CLI and Cloudflare audit scripts), git, and [uv](https://docs.astral.sh/uv/).
 3. **Python environment**
@@ -252,8 +256,23 @@ Not installed:
    bash .claude/scripts/vet-skill.sh <owner/repo@skill>   # add --llm for SkillSpector's LLM pass
    npx skills add <owner/repo> --skill <skill> --agent claude-code
    ```
-8. **Start Claude Code** from the repo root and follow the `log.txt` format in `AGENTS.md`.
-9. **Run** (once implemented)
+8. **Enable the 90% usage reminder** (optional; claude.ai Pro/Max/Ultra plans only, since API-key users get no `rate_limits` data). Copy the scripts and add this to your user settings, `~/.claude/settings.json`, keeping any hooks you already have:
+   ```bash
+   mkdir -p ~/.claude/scripts && cp .claude/scripts/usage_*.py ~/.claude/scripts/
+   ```
+   ```json
+   {
+     "statusLine": { "type": "command", "command": "python ~/.claude/scripts/usage_statusline.py" },
+     "hooks": {
+       "UserPromptSubmit": [
+         { "hooks": [ { "type": "command", "command": "python ~/.claude/scripts/usage_alert_hook.py", "timeout": 10 } ] }
+       ]
+     }
+   }
+   ```
+   The status line shows model, context and 5h/7d usage, and adds a `!!` warning at 90%. The hook adds a one-time reminder per window, which `usage-alert.md` tells Claude to pass on.
+9. **Start Claude Code** from the repo root and follow the `log.txt` format in `AGENTS.md`.
+10. **Run** (once implemented)
    ```bash
    python code/main.py               # writes ./output.csv
    python code/evaluation/main.py    # writes code/evaluation/evaluation.md and usage_report.md
